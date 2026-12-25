@@ -22,6 +22,9 @@ pub mod limits {
     pub const RPM: RangeInclusive<f64> = 0.0..=100_000.0;
     pub const CLEARANCE: RangeInclusive<f64> = 0.0..=5.0;
     pub const BOLTS: RangeInclusive<u32> = 1..=60;
+    /// Half of the angle of a cone [deg].
+    pub const CONE: RangeInclusive<f64> = 5.0..=70.0;
+    pub const STATIONS: RangeInclusive<u32> = 4..=60;
     pub const PRESSURE_ANGLE: RangeInclusive<f64> = 5.0..=70.0;
 }
 
@@ -39,10 +42,37 @@ pub enum CamKind {
     /// Two plate cams in one piece on the same shaft. The follower has two rollers, one on each cam, that hold the cams between them,
     /// so it needs no spring.
     Conjugate,
+    /// Constant breadth (flat faces) or constant diameter (rollers): a plate cam between two faces or rollers of one frame, which it
+    /// touches on opposite sides, so it needs no spring. The motion is given for the first half of the turn; the second half brings the
+    /// follower back in the same way.
+    Constant,
+    /// A plate that slides to and fro instead of turning; its upper edge lifts the follower. 360 degrees of the motion are the length
+    /// body.travel; the motion starts at 0 and may end at any height.
+    Linear,
+    /// End cam: a pipe whose uneven end pushes a roller along its axis. Needs a spring.
+    End,
+    /// Cone with a groove around it, which moves a roller along its side.
+    Cone,
+    /// Sphere with a groove around it, which swings an arm around an axis through its middle.
+    Sphere,
+    /// Indexing cam: it turns a turret with body.stations rollers by one station in every turn and holds it in between. The motion starts
+    /// at 0, only goes forwards, and its end counts as one station.
+    Index,
 }
 
 impl CamKind {
-    pub const ALL: [CamKind; 4] = [CamKind::Plate, CamKind::Conjugate, CamKind::Groove, CamKind::Barrel];
+    pub const ALL: [CamKind; 10] = [
+        CamKind::Plate,
+        CamKind::Constant,
+        CamKind::Conjugate,
+        CamKind::Groove,
+        CamKind::Linear,
+        CamKind::Barrel,
+        CamKind::End,
+        CamKind::Cone,
+        CamKind::Sphere,
+        CamKind::Index,
+    ];
 
     pub fn label_zh(self) -> &'static str {
         match self {
@@ -50,17 +80,100 @@ impl CamKind {
             CamKind::Groove => "溝槽凸輪",
             CamKind::Barrel => "圓柱凸輪",
             CamKind::Conjugate => "共軛凸輪",
+            CamKind::Constant => "等寬等徑凸輪",
+            CamKind::Linear => "移動凸輪",
+            CamKind::End => "端面凸輪",
+            CamKind::Cone => "圓錐凸輪",
+            CamKind::Sphere => "球面凸輪",
+            CamKind::Index => "分度凸輪",
+        }
+    }
+
+    /// Name in files that hold only ASCII.
+    pub fn name(self) -> &'static str {
+        match self {
+            CamKind::Plate => "plate",
+            CamKind::Groove => "groove",
+            CamKind::Barrel => "barrel",
+            CamKind::Conjugate => "conjugate",
+            CamKind::Constant => "constant",
+            CamKind::Linear => "linear",
+            CamKind::End => "end",
+            CamKind::Cone => "cone",
+            CamKind::Sphere => "sphere",
+            CamKind::Index => "index",
+        }
+    }
+
+    /// Whether the follower runs around the cam and moves along or across its axis.
+    pub fn is_spatial(self) -> bool {
+        matches!(self, CamKind::Barrel | CamKind::End | CamKind::Cone | CamKind::Sphere | CamKind::Index)
+    }
+
+    /// Whether the roller may run in a groove or on both sides of a ridge.
+    pub fn is_grooved(self) -> bool {
+        matches!(self, CamKind::Groove | CamKind::Barrel | CamKind::Cone | CamKind::Sphere)
+    }
+
+    /// What the angles of the motion stand for.
+    pub fn cycle(self) -> Cycle {
+        match self {
+            CamKind::Constant => Cycle::Half,
+            CamKind::Linear | CamKind::Index => Cycle::Open,
+            _ => Cycle::Turn,
         }
     }
 }
 
+/// Shape of an indexing cam.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IndexForm {
+    /// A cylinder; the rollers stand on the face of the turret, whose axis crosses that of the cam at a distance.
+    #[default]
+    Cylindrical,
+    /// Hollow around the turret, which carries the rollers on its rim (roller gear cam). The rollers can be preloaded.
+    Globoidal,
+}
+
+impl IndexForm {
+    pub const ALL: [IndexForm; 2] = [IndexForm::Cylindrical, IndexForm::Globoidal];
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            IndexForm::Cylindrical => "圓柱式",
+            IndexForm::Globoidal => "弧面式",
+        }
+    }
+}
+
+/// How the motion of a cam goes on after its last angle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Cycle {
+    /// It begins again after 360 degrees, so it ends where it begins.
+    #[default]
+    Turn,
+    /// It is given for 180 degrees; then the same comes the other way around.
+    Half,
+    /// It begins at 0 and ends anywhere after 360 degrees.
+    Open,
+}
+
+impl Cycle {
+    /// Degrees that the segments add up to, and that points of a diagram stay below.
+    pub fn angle(self) -> f64 {
+        if self == Cycle::Half { 180.0 } else { 360.0 }
+    }
+}
+
 /// What touches the cam.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Tip {
     #[default]
     Roller,
-    /// Flat face at a right angle to the way of the follower. Only for translating followers of plate cams.
+    /// Flat face. That of a translating follower is at a right angle to its way; that of an oscillating one lies along the arm. Only for
+    /// plate cams and cams of constant breadth.
     Flat,
     /// Sharp edge. Only for plate cams.
     Knife,
@@ -84,7 +197,8 @@ pub enum Movement {
     /// On a straight line. Positions of the motion are in mm.
     #[default]
     Translating,
-    /// On an arm that swings around a pivot. Positions of the motion are in degrees. Not for barrel cams.
+    /// On an arm that swings around a pivot. Positions of the motion are in degrees. Linear and cone cams and cams of
+    /// constant breadth only have the translating movement, sphere and indexing cams only this one.
     Oscillating,
 }
 
@@ -117,9 +231,12 @@ pub struct Follower {
     pub roller_diameter: f64,
     /// Width of the roller; 0 = automatic (as thick as the cam, or as deep as the groove allows).
     pub roller_width: f64,
-    /// Distance of the line on which a translating roller or knife moves from the axis of the cam, positive to the right (+X).
+    /// Distance of the line on which a translating roller or knife edge moves from the axis of the cam, positive to the right (+X).
+    /// Oscillating flat face: distance of the face from the pivot, positive towards the cam.
     pub offset: f64,
-    /// Oscillating: distance from the pivot to the middle of the roller.
+    /// Oscillating: distance from the pivot to the middle of the roller; flat face: to where it touches the cam in its lowest position.
+    /// Indexing cams: radius of the circle of the rollers on the turret, 0 = automatic. Not used by sphere cams, whose arm turns around
+    /// the middle of the sphere.
     pub arm_length: f64,
     /// Oscillating: distance from the axis of the cam to the pivot; 0 = automatic.
     pub pivot_distance: f64,
@@ -129,7 +246,7 @@ pub struct Follower {
     /// [deg]; 0 = automatic, so that both cams have the same base circle. The same for the two rollers of a ridge, where 0 = automatic makes
     /// the ridge about a third as thick as the rollers.
     pub roller_spacing: f64,
-    /// Groove and barrel cams with body.conjugate and the form stepped: diameter of the second, smaller roller at the bottom of the groove; 0 = automatic.
+    /// Cams with a groove, body.conjugate and the form stepped: diameter of the second, smaller roller at the bottom of the groove; 0 = automatic.
     pub second_roller_diameter: f64,
 }
 
@@ -359,29 +476,42 @@ pub struct Body {
     /// Plate and groove cams: diameter of the base circle, on which the follower stands in its lowest position (groove cams: inner
     /// side of the groove); 0 = automatic: as small as pressure angle, curvature and bore allow.
     pub base_diameter: f64,
-    /// Plate and groove cams: thickness; conjugate cams: of each of the two cams.
+    /// Plate and groove cams: thickness; conjugate cams: of each of the two cams; end cams: of the disc at the back.
     pub thickness: f64,
+    /// Linear cams: length of the plate over which the motion takes place, which counts as 360 degrees; 0 = automatic: as short as
+    /// pressure angle and curvature allow.
+    pub travel: f64,
+    /// Linear cams: height of the plate below its lowest edge; 0 = automatic.
+    pub base_height: f64,
     /// Conjugate cams: distance between the two cams; 0 = automatic.
     pub gap: f64,
-    /// Groove cams: outer diameter of the disc; barrel cams: of the cylinder; 0 = automatic.
+    /// Groove cams: outer diameter of the disc; barrel and end cams: of the cylinder; cone cams: at the thick end; sphere cams: of the
+    /// sphere; globoidal indexing cams: at the thinnest place; 0 = automatic.
     pub outer_diameter: f64,
-    /// Barrel cams: length of the cylinder; 0 = automatic.
+    /// Barrel, cone, sphere and indexing cams: length along the axis; end cams: from the back to the highest place; 0 = automatic.
     pub length: f64,
-    /// Groove and barrel cams: depth of the groove or height of the ridge; 0 = automatic.
+    /// Cone cams: angle between the side and the axis in degrees, 5 to 70.
+    pub cone_angle: f64,
+    /// Indexing cams: number of stations and rollers of the turret, 4 to 60.
+    pub stations: u32,
+    /// Indexing cams: cylindrical or globoidal.
+    pub index_form: IndexForm,
+    /// Groove, barrel, cone and sphere cams: depth of the groove or height of the ridge; indexing cams: height of the ridge; end cams:
+    /// thickness of the wall of the pipe; 0 = automatic.
     pub groove_depth: f64,
-    /// Groove and barrel cams: two rollers that touch opposite sides, so there is no play and no roller has to change its direction of
+    /// Groove, barrel, cone and sphere cams: two rollers that touch opposite sides, so there is no play and no roller has to change its direction of
     /// rotation; see conjugate_form. (Conjugate plate cams are a kind of cam of their own: cam = conjugate.)
     pub conjugate: bool,
-    /// Groove and barrel cams with conjugate = true: how the two rollers are arranged.
+    /// The same cams with conjugate = true: how the two rollers are arranged.
     pub conjugate_form: ConjugateForm,
-    /// Groove and barrel cams: how much wider the groove is than the roller. Conjugate cams and ridges: play of the rollers, taken from
+    /// How much wider the groove is than the roller. Conjugate cams and ridges: play of the rollers, taken from
     /// the second cam or from the side of the ridge that the second roller touches.
     pub clearance: f64,
 }
 
 impl Default for Body {
     fn default() -> Self {
-        Body { base_diameter: 0.0, thickness: 12.0, gap: 0.0, outer_diameter: 0.0, length: 0.0, groove_depth: 0.0, conjugate: false, conjugate_form: ConjugateForm::Stepped, clearance: 0.05 }
+        Body { base_diameter: 0.0, thickness: 12.0, travel: 0.0, base_height: 0.0, gap: 0.0, outer_diameter: 0.0, length: 0.0, cone_angle: 30.0, stations: 8, index_form: IndexForm::Cylindrical, groove_depth: 0.0, conjugate: false, conjugate_form: ConjugateForm::Stepped, clearance: 0.05 }
     }
 }
 
@@ -489,6 +619,81 @@ impl Default for Bolts {
     }
 }
 
+/// What the cam and the roller are made of.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Material {
+    /// Carburized or through-hardened, 58 to 62 HRC.
+    HardenedSteel,
+    /// Quenched and tempered carbon steel (S45C, C45).
+    #[default]
+    Steel,
+    /// Austenitic (304).
+    StainlessSteel,
+    DuctileIron,
+    CastIron,
+    Bronze,
+    /// 6061-T6
+    Aluminium,
+    /// Acetal.
+    Pom,
+    /// PA6
+    Nylon,
+    /// Printed solid.
+    Pla,
+}
+
+/// What the follower weighs and what acts on it, for forces, the contact pressure and the torque. It does not change the shape of the
+/// cam. For an oscillating follower everything counts at the middle of the roller: a moment of inertia J is the mass J / arm_length^2.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Load {
+    pub cam_material: Material,
+    /// Material of the roller or of the flat face.
+    pub follower_material: Material,
+    /// Mass of everything that moves with the follower [kg].
+    pub mass: f64,
+    /// Constant force that presses the follower against the cam [N], for example the work it does while rising, or its weight.
+    pub force: f64,
+    /// Rate of the spring that presses the follower against the cam [N/mm]; 0 = automatic: strong enough at this speed. Cams that guide
+    /// the follower on both sides have no spring if both values are 0.
+    pub spring_rate: f64,
+    /// Force of the spring in the lowest position [N]; 0 = automatic.
+    pub preload: f64,
+    /// Contact pressure that is allowed [MPa]; 0 = usual value of the weaker material.
+    pub max_stress: f64,
+}
+
+impl Default for Load {
+    fn default() -> Self {
+        Load { cam_material: Material::Steel, follower_material: Material::HardenedSteel, mass: 0.5, force: 0.0, spring_rate: 0.0, preload: 0.0, max_stress: 0.0 }
+    }
+}
+
+/// How the cam is milled, for files with G-code. It does not change the cam.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct Machining {
+    /// Diameter of the end mill [mm]; 0 = a usual size that fits.
+    pub cutter_diameter: f64,
+    /// [mm/min]
+    pub feed: f64,
+    /// Feed when it goes down into the material [mm/min].
+    pub plunge_feed: f64,
+    /// Speed of the spindle [rpm].
+    pub spindle: f64,
+    /// Depth of a layer [mm].
+    pub step_down: f64,
+    /// Height above the part at which it moves freely [mm].
+    pub safe_height: f64,
+}
+
+impl Default for Machining {
+    fn default() -> Self {
+        Machining { cutter_diameter: 0.0, feed: 400.0, plunge_feed: 120.0, spindle: 6000.0, step_down: 1.0, safe_height: 5.0 }
+    }
+}
+
 /// All parameters of a cam.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
@@ -503,15 +708,21 @@ pub struct CamSpec {
     /// On the front (+Z), where the groove of a face cam is.
     pub hub_right: Hub,
     pub bolts: Bolts,
+    pub load: Load,
+    pub machining: Machining,
 }
 
 impl CamSpec {
     pub fn oscillating(&self) -> bool {
-        self.follower.movement == Movement::Oscillating && self.cam != CamKind::Barrel
+        match self.cam {
+            CamKind::Constant | CamKind::Linear | CamKind::Cone => false,
+            CamKind::Sphere | CamKind::Index => true,
+            _ => self.follower.movement == Movement::Oscillating,
+        }
     }
 
     fn two_rollers(&self, form: ConjugateForm) -> bool {
-        self.body.conjugate && self.body.conjugate_form == form && matches!(self.cam, CamKind::Groove | CamKind::Barrel)
+        self.body.conjugate && self.body.conjugate_form == form && self.cam.is_grooved()
     }
 
     /// Whether the groove has a step for two rollers.
@@ -563,10 +774,30 @@ pub enum Example {
     BarrelRidge,
     /// Plate cam whose motion is drawn as a diagram of straight lines, a curve and rounded corners.
     Diagram,
+    /// Plate cam with a flat face on a swinging arm.
+    PlateArmFlat,
+    /// Cam of constant breadth between two flat faces.
+    ConstantBreadth,
+    /// Cam of constant diameter between two rollers.
+    ConstantDiameter,
+    /// Plate that slides under a roller.
+    Linear,
+    /// Cylinder cam with a groove for a roller on a swinging arm.
+    BarrelArm,
+    /// Pipe whose uneven end lifts a roller.
+    End,
+    /// Cone cam with a groove.
+    Cone,
+    /// Sphere cam with a groove for an arm that swings around its middle.
+    Sphere,
+    /// Cylindrical indexing cam with a turret.
+    IndexCylindrical,
+    /// Globoidal indexing cam with a turret.
+    IndexGloboidal,
 }
 
 impl Example {
-    pub const ALL: [Example; 14] = [
+    pub const ALL: [Example; 24] = [
         Example::PlateRoller,
         Example::PlateFlat,
         Example::PlateKnife,
@@ -581,6 +812,16 @@ impl Example {
         Example::GrooveRidge,
         Example::BarrelRidge,
         Example::Diagram,
+        Example::PlateArmFlat,
+        Example::ConstantBreadth,
+        Example::ConstantDiameter,
+        Example::Linear,
+        Example::BarrelArm,
+        Example::End,
+        Example::Cone,
+        Example::Sphere,
+        Example::IndexCylindrical,
+        Example::IndexGloboidal,
     ];
 
     pub fn key(self) -> &'static str {
@@ -599,6 +840,16 @@ impl Example {
             Example::GrooveRidge => "groove_ridge",
             Example::BarrelRidge => "barrel_ridge",
             Example::Diagram => "diagram",
+            Example::PlateArmFlat => "plate_arm_flat",
+            Example::ConstantBreadth => "constant_breadth",
+            Example::ConstantDiameter => "constant_diameter",
+            Example::Linear => "linear",
+            Example::BarrelArm => "barrel_arm",
+            Example::End => "end",
+            Example::Cone => "cone",
+            Example::Sphere => "sphere",
+            Example::IndexCylindrical => "index_cylindrical",
+            Example::IndexGloboidal => "index_globoidal",
         }
     }
 
@@ -623,6 +874,37 @@ impl Example {
             Example::Conjugate => {
                 (s.cam, s.body.clearance) = (CamKind::Conjugate, 0.0);
                 s.motion.set_angles([100.0, 50.0, 120.0, 90.0]);
+            }
+            Example::PlateArmFlat => {
+                (s.follower.movement, s.follower.tip) = (Movement::Oscillating, Tip::Flat);
+                s.motion.segments.iter_mut().for_each(|m| (m.to, m.law) = (m.to * 0.8, Law::ModifiedSine));
+            }
+            Example::ConstantBreadth | Example::ConstantDiameter => {
+                s.cam = CamKind::Constant;
+                s.body.clearance = 0.0;
+                s.follower.tip = if self == Example::ConstantBreadth { Tip::Flat } else { Tip::Roller };
+                s.motion.segments = [(30.0, 0.0), (120.0, 15.0), (30.0, 15.0)].map(|(angle, to)| Segment { angle, to, law: Law::default() }).into();
+            }
+            Example::Linear => {
+                s.cam = CamKind::Linear;
+                s.bore.enabled = false;
+                s.motion.segments = [(30.0, 0.0), (130.0, 30.0), (50.0, 30.0), (110.0, 10.0), (40.0, 10.0)].map(|(angle, to)| Segment { angle, to, law: Law::default() }).into();
+            }
+            Example::End | Example::Cone => {
+                s.cam = if self == Example::End { CamKind::End } else { CamKind::Cone };
+                s.motion.segments.iter_mut().for_each(|m| m.to *= 1.4);
+            }
+            Example::BarrelArm | Example::Sphere => {
+                (s.cam, s.follower.movement) = (if self == Example::Sphere { CamKind::Sphere } else { CamKind::Barrel }, Movement::Oscillating);
+                s.motion.segments.iter_mut().for_each(|m| (m.to, m.law) = (m.to * 1.6, Law::ModifiedSine));
+            }
+            Example::IndexCylindrical | Example::IndexGloboidal => {
+                s.cam = CamKind::Index;
+                (s.follower.arm_length, s.follower.movement) = (0.0, Movement::Oscillating);
+                (s.body.stations, s.body.clearance) = if self == Example::IndexGloboidal { (6, 0.0) } else { (8, 0.0) };
+                s.body.index_form = if self == Example::IndexGloboidal { IndexForm::Globoidal } else { IndexForm::Cylindrical };
+                let stop = 360.0 / s.body.stations as f64;
+                s.motion.segments = [(120.0, stop), (240.0, stop)].map(|(angle, to)| Segment { angle, to, law: Law::ModifiedSine }).into();
             }
             Example::PlateArm | Example::GrooveArm | Example::ConjugateArm => {
                 s.follower.movement = Movement::Oscillating;

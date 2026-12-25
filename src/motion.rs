@@ -1,6 +1,6 @@
 //! Motion laws and the motion of the follower over one turn of the cam.
 
-use crate::params::{limits, Diagram, Law, LineKind, Motion, MotionSource};
+use crate::params::{limits, Cycle, Diagram, DiagramPoint, Law, LineKind, Motion, MotionSource, Segment};
 use std::f64::consts::{PI, TAU};
 
 /// Position and its first three derivatives.
@@ -211,6 +211,13 @@ impl Piece {
     pub fn at(&self, t: f64) -> f64 {
         self.from + (self.to - self.from) * t
     }
+
+    /// Angles about `step` apart with both ends of the piece, at least nine.
+    pub fn samples(&self, step: f64) -> impl Iterator<Item = f64> + use<> {
+        let n = ((self.to - self.from) / step).ceil().max(8.0) as usize;
+        let piece = *self;
+        (0..=n).map(move |i| piece.at(i as f64 / n as f64))
+    }
 }
 
 /// Part of a drawn motion.
@@ -234,8 +241,23 @@ pub struct Drawn {
 }
 
 impl Drawn {
-    /// Checks the points.
     pub fn new(d: &Diagram, unit: f64) -> Result<Drawn, String> {
+        Drawn::of(d, unit, Cycle::Turn)
+    }
+
+    /// Checks the points.
+    pub fn of(d: &Diagram, unit: f64, cycle: Cycle) -> Result<Drawn, String> {
+        let whole;
+        let d = if cycle == Cycle::Half {
+            if let Some(i) = d.points.iter().position(|p| p.angle >= 180.0) {
+                return Err(format!("這種凸輪只畫前半圈，第 {} 點的角度必須小於 180°，後半圈會自動產生 (motion.diagram.points[{i}].angle must be below 180: the second half follows by itself)", i + 1));
+            }
+            whole = d.doubled();
+            &whole
+        } else {
+            d
+        };
+        let open = cycle == Cycle::Open;
         let (p, n) = (&d.points, d.points.len());
         if !(2..=limits::POINTS).contains(&n) {
             return Err(format!("位置圖需要 2 ~ {} 個點 (motion.diagram.points needs 2 to {} entries)", limits::POINTS, limits::POINTS));
@@ -265,7 +287,11 @@ impl Drawn {
 
         // angles and positions of the points; the first one comes again at the end
         let x: Vec<f64> = p.iter().map(|q| q.angle.to_radians()).chain([p[0].angle.to_radians() + TAU]).collect();
-        let y: Vec<f64> = p.iter().chain([&p[0]]).map(|q| q.position * unit).collect();
+        let mut y: Vec<f64> = p.iter().chain([&p[0]]).map(|q| q.position * unit).collect();
+        if open {
+            // the follower stays where the last point is
+            y[n] = y[n - 1];
+        }
         let length = |i: usize| x[i + 1] - x[i];
         let slope = |i: usize| (y[i + 1] - y[i]) / length(i);
         let curve = |i: usize| p[i].line == LineKind::Curve;
@@ -347,7 +373,14 @@ impl Drawn {
                 }
             }
         };
-        let lines: Vec<Vec<Span>> = (0..n).map(line).collect();
+        let mut lines: Vec<Vec<Span>> = (0..n).map(line).collect();
+        if open {
+            let level = |from: f64, to: f64, y: f64| Span { from, to, dwell: true, shape: Shape::Poly { start: from, c: [y, 0.0, 0.0, 0.0, 0.0, 0.0] } };
+            lines[n - 1] = vec![level(x[n - 1], TAU, y[n - 1])];
+            if x[0] > 0.0 {
+                lines[n - 1].push(level(TAU, x[n], y[0]));
+            }
+        }
 
         // which lines have to change near their ends: straight ones to reach the velocity at the point, laws that begin or end with an
         // acceleration that the neighbor does not have
@@ -439,6 +472,12 @@ impl Drawn {
         Drawn::sampled(self.lines[i].iter(), step)
     }
 
+    /// Position of the finished motion at an angle [rad] between the first point and the same one in the next turn.
+    pub fn position(&self, angle: f64) -> f64 {
+        let i = self.rounded.partition_point(|s| s.to < angle).min(self.rounded.len() - 1);
+        self.rounded[i].shape.jet(angle)[0]
+    }
+
     /// Points of the whole motion with rounded corners.
     pub fn motion(&self, step: f64) -> Vec<[f64; 2]> {
         Drawn::sampled(self.rounded.iter(), step)
@@ -524,6 +563,15 @@ impl Drawn {
 /// Parts of a drawn motion that are shorter are left out [rad].
 const SLIVER: f64 = 1e-6;
 
+impl Diagram {
+    /// The whole turn of a motion that is given for its first half.
+    pub fn doubled(&self) -> Diagram {
+        let (lo, hi) = self.points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |r, p| (r.0.min(p.position), r.1.max(p.position)));
+        let second = self.points.iter().map(|p| DiagramPoint { angle: p.angle + 180.0, position: lo + hi - p.position, ..p.clone() });
+        Diagram { points: self.points.iter().cloned().chain(second).collect(), ..self.clone() }
+    }
+}
+
 /// Checked motion over one turn, in smooth pieces. Its positions are lengths [mm] or angles [rad].
 #[derive(Clone, Debug)]
 pub struct Course {
@@ -532,6 +580,8 @@ pub struct Course {
     pub range: [f64; 2],
     /// Height in the drawn diagram that has become the lowest position.
     pub lowest: f64,
+    /// It does not end where it begins.
+    pub open: bool,
 }
 
 /// Longest piece in which the follower stands still [rad].
@@ -540,13 +590,18 @@ const LONGEST_DWELL: f64 = 2.0 * PI / 3.0 + 1e-9;
 impl Course {
     /// `unit`: what one unit of the positions is, 1 for mm and a degree in radians for angles.
     pub fn new(m: &Motion, unit: f64) -> Result<Course, String> {
+        Course::of(m, unit, Cycle::Turn)
+    }
+
+    pub fn of(m: &Motion, unit: f64, cycle: Cycle) -> Result<Course, String> {
+        let open = cycle == Cycle::Open;
         if m.source == MotionSource::Diagram {
-            let (pieces, lowest) = Drawn::new(&m.diagram, unit)?.pieces()?;
+            let (pieces, lowest) = Drawn::of(&m.diagram, unit, cycle)?.pieces()?;
             let highest = pieces.iter().map(|p| p.jet(p.from)[0]).fold(0.0, f64::max);
             if highest < 1e-4 * unit {
                 return Err("位置圖是平的，從動件不會移動 (the follower does not move: give points of motion.diagram different positions)".into());
             }
-            return Ok(Course { pieces, range: [0.0, highest], lowest });
+            return Ok(Course { pieces, range: [0.0, highest], lowest, open });
         }
         let n = m.segments.len();
         if !(2..=limits::SEGMENTS).contains(&n) {
@@ -562,13 +617,25 @@ impl Course {
             }
         }
         let sum: f64 = m.segments.iter().map(|s| s.angle).sum();
-        if (sum - 360.0).abs() > 1e-6 {
-            let (zh, en) = if sum < 360.0 { ("還少", "missing") } else { ("超過", "too many") };
-            let off = crate::geom::plain((sum - 360.0).abs(), 4);
-            return Err(format!("各段角度的總和必須是 360°，目前{zh} {off}° (the angles of motion.segments must add up to 360, {off} {en})"));
+        let total = cycle.angle();
+        if (sum - total).abs() > 1e-6 {
+            let (zh, en) = if sum < total { ("還少", "missing") } else { ("超過", "too many") };
+            let off = crate::geom::plain((sum - total).abs(), 4);
+            let half = if cycle == Cycle::Half { "（後半圈會自動產生）" } else { "" };
+            return Err(format!("各段角度的總和必須是 {total}°{half}，目前{zh} {off}° (the angles of motion.segments must add up to {total}, {off} {en})"));
         }
+        let mut segments = m.segments.clone();
+        if cycle == Cycle::Half {
+            // from the last position of the first half back to 0
+            let top = m.segments[n - 1].to;
+            if m.segments.iter().any(|s| s.to > top + 1e-9) {
+                return Err("前半圈的最後一段必須停在最高位置，後半圈才能對稱地回來 (the last segment must end at the highest position)".into());
+            }
+            segments.extend(m.segments.iter().map(|s| Segment { to: top - s.to, ..s.clone() }));
+        }
+        let (m, n) = (&Motion { segments, ..Motion::default() }, if cycle == Cycle::Half { 2 * n } else { n });
         let lowest = m.segments.iter().map(|s| s.to).fold(f64::MAX, f64::min);
-        if lowest > 1e-9 {
+        if lowest > 1e-9 && !open {
             return Err(format!("最低的位置必須是 0，目前是 {lowest} (the lowest motion.segments[].to must be 0)"));
         }
         let highest = m.segments.iter().map(|s| s.to).fold(0.0, f64::max);
@@ -576,7 +643,7 @@ impl Course {
             return Err("至少要有一段升程，從動件才會移動 (the follower does not move: give a segment a higher position)".into());
         }
         // the last segment ends where the first one begins
-        let mut base = m.segments[n - 1].to * unit;
+        let mut base = if open { 0.0 } else { m.segments[n - 1].to * unit };
         let (mut start, mut pieces) = (0.0, Vec::new());
         for (i, s) in m.segments.iter().enumerate() {
             let end = if i + 1 == n { TAU } else { start + s.angle.to_radians() };
@@ -596,22 +663,20 @@ impl Course {
             base = s.to * unit;
             start = end;
         }
-        Ok(Course { pieces, range: [0.0, highest * unit], lowest: 0.0 })
+        Ok(Course { pieces, range: [0.0, highest * unit], lowest: 0.0, open })
     }
 
     /// The motion at any cam angle [rad].
     pub fn jet(&self, angle: f64) -> Jet {
-        let a = angle.rem_euclid(TAU);
+        // an open motion has its last position at 360 degrees
+        let a = if self.open && (0.0..=TAU).contains(&angle) { angle } else { angle.rem_euclid(TAU) };
         let i = self.pieces.partition_point(|p| p.to < a).min(self.pieces.len() - 1);
         self.pieces[i].jet(a)
     }
 
     /// Angles in every piece, about `step` apart, with the ends of all pieces.
     pub fn samples(&self, step: f64) -> impl Iterator<Item = (&Piece, f64)> + '_ {
-        self.pieces.iter().flat_map(move |p| {
-            let n = ((p.to - p.from) / step).ceil().max(8.0) as usize;
-            (0..=n).map(move |i| (p, p.at(i as f64 / n as f64)))
-        })
+        self.pieces.iter().flat_map(move |p| p.samples(step).map(move |a| (p, a)))
     }
 }
 
@@ -658,8 +723,8 @@ mod tests {
     fn peaks_are_those_of_the_handbooks() {
         let known = [
             (Law::Parabolic, 2.0, 4.0),
-            (Law::Harmonic, 1.5708, 4.9348),
-            (Law::Cycloidal, 2.0, 6.2832),
+            (Law::Harmonic, 0.5 * PI, 4.9348),
+            (Law::Cycloidal, 2.0, 2.0 * PI),
             (Law::ModifiedTrapezoid, 2.0, 4.8881),
             (Law::ModifiedSine, 1.7596, 5.5280),
             (Law::Poly345, 1.875, 5.7735),

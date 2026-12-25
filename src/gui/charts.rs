@@ -2,7 +2,9 @@
 
 use crate::barrel::Step;
 use crate::geom::plain;
+use crate::model::Content;
 use crate::params::{CamKind, MotionSource, Segment, Tip};
+use crate::spatial::{Body, Way};
 use crate::plan::{Form, Plan, Sample};
 use eframe::egui::{self, pos2, vec2, Align2, Color32, FontId, Rect, RichText, Sense, Shape, Stroke, Ui};
 use std::f64::consts::PI;
@@ -11,41 +13,54 @@ use std::f64::consts::PI;
 pub(super) const SERIES: [Color32; 2] = [Color32::from_rgb(0x25, 0x7d, 0xe0), Color32::from_rgb(0xf4, 0x72, 0x30)];
 const GRID: Color32 = Color32::from_rgb(228, 230, 233);
 const INK: Color32 = Color32::from_rgb(60, 63, 68);
-const INK_2: Color32 = Color32::from_rgb(105, 109, 116);
+pub(super) const INK_2: Color32 = Color32::from_rgb(105, 109, 116);
 
 /// Factor from the positions of a plan (mm or rad) to those shown (mm or deg).
 pub(super) fn per_unit(plan: &Plan) -> f64 {
     if plan.spec.oscillating() { 180.0 / PI } else { 1.0 }
 }
 
-struct Chart {
-    title: &'static str,
+type Value<'a> = Box<dyn Fn(&Sample) -> [Option<f64>; 2] + 'a>;
+
+struct Chart<'a> {
+    what: Content,
     symbol: &'static str,
     unit: String,
     /// One value for every roller.
-    value: Box<dyn Fn(&Sample) -> [Option<f64>; 2]>,
+    value: Value<'a>,
     /// Name and value of a dashed line.
     limit: Option<(&'static str, f64)>,
 }
 
-fn charts(plan: &Plan) -> Vec<Chart> {
+impl Chart<'_> {
+    fn title(&self) -> &'static str {
+        // the drive of a cam that slides
+        if self.what == Content::Torque && self.unit == "N" { "推動力" } else { self.what.label_zh() }
+    }
+}
+
+fn charts(plan: &Plan) -> Vec<Chart<'_>> {
     let (k, omega) = (per_unit(plan), plan.spec.motion.rpm * PI / 30.0);
     let unit = plan.spec.unit();
     // two rollers on one stud of a disc cam, or beside a ridge on a cylinder, always have the same pressure angle
-    let own = if plan.spec.ridged() { plan.spec.cam == CamKind::Groove } else { plan.spec.cam != CamKind::Groove };
-    let jet = move |i: usize| -> Box<dyn Fn(&Sample) -> [Option<f64>; 2]> { Box::new(move |s| [Some(s.jet[i] * k * omega.powi(i as i32)), None]) };
+    let swings = matches!(&plan.form, Form::Barrel(t) if t.swings());
+    let own = if plan.spec.ridged() { plan.spec.cam == CamKind::Groove || swings } else { plan.spec.cam != CamKind::Groove };
+    let (_, force, per) = plan.drive();
+    let jet = move |i: usize| -> Value { Box::new(move |s| [Some(s.jet[i] * k * omega.powi(i as i32)), None]) };
     vec![
-        Chart { title: "位置", symbol: "s", unit: unit.into(), value: jet(0), limit: None },
-        Chart { title: "速度", symbol: "v", unit: format!("{unit}/s"), value: jet(1), limit: None },
-        Chart { title: "加速度", symbol: "a", unit: format!("{unit}/s²"), value: jet(2), limit: None },
-        Chart { title: "躍度", symbol: "j", unit: format!("{unit}/s³"), value: jet(3), limit: None },
+        Chart { what: Content::Position, symbol: "s", unit: unit.into(), value: jet(0), limit: None },
+        Chart { what: Content::Velocity, symbol: "v", unit: format!("{unit}/s"), value: jet(1), limit: None },
+        Chart { what: Content::Acceleration, symbol: "a", unit: format!("{unit}/s²"), value: jet(2), limit: None },
+        Chart { what: Content::Jerk, symbol: "j", unit: format!("{unit}/s³"), value: jet(3), limit: None },
         Chart {
-            title: "壓力角",
+            what: Content::PressureAngle,
             symbol: "α",
             unit: "°".into(),
             value: Box::new(move |s| [Some(s.pressure_angle.to_degrees()), s.second.filter(|_| own).map(|c| c.0.to_degrees())]),
             limit: (plan.spec.follower.tip != Tip::Flat).then_some(("目標", plan.peaks.wanted.to_degrees())),
         },
+        Chart { what: Content::Force, symbol: "F", unit: "N".into(), value: Box::new(|s| [Some(plan.force(s, plan.loads.spring).normal), None]), limit: None },
+        Chart { what: Content::Torque, symbol: force, unit: per.into(), value: Box::new(|s| [Some(plan.force(s, plan.loads.spring).torque), None]), limit: None },
     ]
 }
 
@@ -73,10 +88,16 @@ pub(super) fn step(range: f64, count: f64) -> f64 {
     [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * power).find(|s| *s >= raw * 0.999).unwrap_or(raw)
 }
 
-/// Draws all charts below each other in the space that is left. Returns the cam angle [deg] on which the user clicks.
-pub(super) fn paint(ui: &mut Ui, plan: &Plan, angle: f64) -> Option<f64> {
-    let charts = charts(plan);
-    let size = vec2(ui.available_width(), (ui.available_height() - 4.0).max(200.0));
+/// Charts in the window for the motion and for the forces.
+pub(super) const MOTION: [Content; 5] = [Content::Position, Content::Velocity, Content::Acceleration, Content::Jerk, Content::PressureAngle];
+pub(super) const FORCES: [Content; 3] = [Content::Position, Content::Force, Content::Torque];
+
+/// Draws the wanted charts below each other in the space that is left, with a line at the cam angle [deg]. Returns the cam angle
+/// [deg] on which the user clicks.
+pub(super) fn paint(ui: &mut Ui, plan: &Plan, show: &[Content], angle: Option<f64>) -> Option<f64> {
+    let mut charts = charts(plan);
+    charts.retain(|c| show.contains(&c.what));
+    let size = vec2(ui.available_width(), (ui.available_height() - 4.0).max(40.0 * charts.len() as f32));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let p = ui.painter_at(rect);
     let small = FontId::proportional(11.0);
@@ -128,7 +149,7 @@ pub(super) fn paint(ui: &mut Ui, plan: &Plan, angle: f64) -> Option<f64> {
                 p.add(Shape::line(line, Stroke::new(2.0_f32, color)));
             }
         }
-        let title = p.text(pos2(rect.left() + 2.0, top + 1.0), Align2::LEFT_TOP, format!("{} {} ({})", c.title, c.symbol, c.unit), FontId::proportional(12.5), INK);
+        let title = p.text(pos2(rect.left() + 2.0, top + 1.0), Align2::LEFT_TOP, format!("{} {} ({})", c.title(), c.symbol, c.unit), FontId::proportional(12.5), INK);
         if values.iter().any(|v| v.1[1].is_some()) {
             // which color is which cam
             let mut at = title.right() + 14.0;
@@ -153,7 +174,9 @@ pub(super) fn paint(ui: &mut Ui, plan: &Plan, angle: f64) -> Option<f64> {
             p.vline(x(deg), top + 20.0..=top + each - 5.0, Stroke::new(1.0_f32, color));
         }
     };
-    line(angle, INK);
+    if let Some(angle) = angle {
+        line(angle, INK);
+    }
 
     let pointer = resp.hover_pos().or(resp.interact_pointer_pos())?;
     let deg = (360.0 * ((pointer.x - left) / (right - left)) as f64).clamp(0.0, 360.0);
@@ -167,7 +190,7 @@ pub(super) fn paint(ui: &mut Ui, plan: &Plan, angle: f64) -> Option<f64> {
                 let v = (c.value)(&s);
                 for (k, value) in v.into_iter().enumerate().filter_map(|(k, v)| Some((k, v?))) {
                     let cam = if v[1].is_some() { ["　A", "　B"][k] } else { "" };
-                    ui.weak(format!("{}{cam}", c.title));
+                    ui.weak(format!("{}{cam}", c.what.label_zh()));
                     ui.label(format!("{} {}", short(value), c.unit));
                     ui.end_row();
                 }
@@ -177,89 +200,189 @@ pub(super) fn paint(ui: &mut Ui, plan: &Plan, angle: f64) -> Option<f64> {
     clicked.then_some(deg)
 }
 
-/// Names and values for the panel below the preview.
-pub(super) fn results(plan: &Plan, volume: Option<f64>) -> Vec<(&'static str, String)> {
+/// A calculated value.
+pub(super) struct Item {
+    pub name: &'static str,
+    pub text: String,
+    /// Names, numbers and units for spreadsheets.
+    pub cells: Vec<(&'static str, f64, String)>,
+}
+
+/// The calculated values. The solid adds the volume.
+pub(super) fn results(plan: &Plan, volume: Option<f64>) -> Vec<Item> {
     let (d, peaks, unit) = (&plan.dims, &plan.peaks, plan.spec.unit());
     let k = per_unit(plan);
-    let space = if plan.spec.oscillating() { "" } else { " " };
-    let mm = |v: f64| format!("{} mm", plain(v, 3));
+    let item = |name, text: String, value: f64, unit: &str| Item { name, text, cells: vec![(name, value, unit.into())] };
+    let mm = |name, v: f64| item(name, format!("{} mm", plain(v, 3)), v, "mm");
+    let deg = |name, v: f64| item(name, format!("{}°", plain(v, 3)), v, "°");
     let mut out = Vec::new();
     let width = |half: f64, step: Option<Step>| 2.0 * half + step.map_or(0.0, |s| s.relief);
-    let stepped = |out: &mut Vec<(&'static str, String)>, step: Option<Step>| {
+    let groove = |half: f64, step: Option<Step>, depth: f64| {
+        let width = width(half, step);
+        let both = format!("{} × {} mm", plain(width, 3), plain(depth, 3));
+        let mut out = vec![Item { name: "溝槽寬 × 深", text: both, cells: vec![("溝槽寬", width, "mm".into()), ("溝槽深", depth, "mm".into())] }];
         if let Some(s) = step {
-            out.push(("上層深度", mm(s.depth)));
-            out.push(("下層溝槽寬", mm(2.0 * s.half + s.relief)));
-            out.push(("小滾子直徑", mm(2.0 * s.roller)));
-            out.push(("非接觸側退讓", mm(s.relief)));
+            out.push(mm("上層深度", s.depth));
+            out.push(mm("下層溝槽寬", 2.0 * s.half + s.relief));
+            out.push(mm("小滾子直徑", 2.0 * s.roller));
+            out.push(mm("非接觸側退讓", s.relief));
         }
+        out
     };
     match &plan.form {
-        Form::Disc { groove, ridge, second, .. } => {
-            out.push(("基圓直徑", mm(2.0 * d.base)));
-            if let Some(g) = groove {
-                out.push(("外徑", mm(2.0 * g.outer)));
-                out.push(("溝槽寬 × 深", format!("{} × {} mm", plain(width(g.half, g.step), 3), plain(g.depth, 3))));
-                stepped(&mut out, g.step);
-            } else if let Some(c) = ridge {
-                out.push(("外徑", mm(2.0 * c.outer)));
-                out.push(("凸脊高度", mm(c.height)));
-                out.push(("凸脊最小厚度", mm(d.ridge)));
+        Form::Disc { groove: channel, ridge, second, .. } => {
+            if d.travel > 0.0 {
+                out.push(mm("全長行程", d.travel));
+                out.push(mm("底部高度", d.base));
+                out.push(mm("總高", d.largest));
             } else {
-                out.push(("輪廓最小半徑", mm(d.smallest)));
-                out.push(("輪廓最大半徑", mm(d.largest)));
+                out.push(mm("基圓直徑", 2.0 * d.base));
+            }
+            if d.twin > 0.0 {
+                out.push(mm(if d.roller > 0.0 { "兩滾子的距離" } else { "兩平面的距離" }, d.twin));
+            }
+            if let Some(g) = channel {
+                out.push(mm("外徑", 2.0 * g.outer));
+                out.extend(groove(g.half, g.step, g.depth));
+            } else if let Some(c) = ridge {
+                out.push(mm("外徑", 2.0 * c.outer));
+                out.push(mm("凸脊高度", c.height));
+                out.push(mm("凸脊最小厚度", d.ridge));
+            } else if d.travel == 0.0 {
+                out.push(mm("輪廓最小半徑", d.smallest));
+                out.push(mm("輪廓最大半徑", d.largest));
             }
             if let Some(c) = second {
-                out.push(("兩片間距", mm(c.gap)));
+                out.push(mm("兩片間距", c.gap));
             }
             if let Some((_, spacing)) = plan.other_roller() {
-                let name = match (plan.spec.oscillating(), ridge) {
-                    (true, None) => "兩臂夾角",
-                    (true, _) => "兩滾子夾角",
-                    _ => "滾子中心距",
-                };
-                out.push((name, if plan.spec.oscillating() { format!("{}°", plain(spacing.to_degrees(), 3)) } else { mm(spacing) }));
+                out.push(match (plan.spec.oscillating(), ridge) {
+                    (true, None) => deg("兩臂夾角", spacing.to_degrees()),
+                    (true, _) => deg("兩滾子夾角", spacing.to_degrees()),
+                    _ => mm("滾子中心距", spacing),
+                });
             }
         }
         Form::Barrel(t) => {
-            out.push(("圓柱外徑", mm(2.0 * t.outer)));
-            out.push(("圓柱長度", mm(t.length)));
-            if let Some(r) = t.rib {
-                out.push(("凸脊高度", mm(t.outer - t.floor)));
-                out.push(("凸脊最小厚度", mm(d.ridge)));
-                out.push(("滾子中心距", mm(r.spacing)));
+            let (diameter, length) = match t.body {
+                Body::Cylinder => ("圓柱外徑", "圓柱長度"),
+                Body::Cone { .. } => ("大端直徑", "本體長度"),
+                Body::Sphere { .. } => ("球直徑", "本體長度"),
+                Body::Globoid { .. } => ("中央外徑", "本體長度"),
+            };
+            out.push(mm(diameter, plan.outer_diameter()));
+            out.push(mm(length, t.length));
+            if let Body::Cone { angle } = t.body {
+                out.push(mm("小端直徑", 2.0 * t.end(1)));
+                out.push(deg("錐面與軸的夾角", angle.to_degrees()));
+            }
+            if let (Some(index), Way::Swing { pivot, .. }) = (t.index, t.ride.way) {
+                let radius = if t.is_globoid() { pivot.y - 0.5 * (t.outer + t.floor) } else { pivot.dist(t.ride.start) };
+                out.push(item("工位數", index.rollers.to_string(), index.rollers as f64, ""));
+                out.push(mm("轉盤半徑", radius));
+                out.push(mm("凸脊高度", t.outer - t.floor));
+                out.push(mm("凸脊最小厚度", d.ridge));
+            } else if t.foot.is_some() {
+                out.push(mm("內徑", 2.0 * t.floor));
+            } else if let Some(r) = t.rib {
+                out.push(mm("凸脊高度", t.outer - t.floor));
+                out.push(mm("凸脊最小厚度", d.ridge));
+                out.push(if t.swings() { deg("兩滾子夾角", r.spacing.to_degrees()) } else { mm("滾子中心距", r.spacing) });
             } else {
-            out.push(("溝槽寬 × 深", format!("{} × {} mm", plain(width(t.half, t.step), 3), plain(t.outer - t.floor, 3))));
-            stepped(&mut out, t.step);
+                out.extend(groove(t.half, t.step, t.outer - t.floor));
             }
         }
     }
     if d.pivot > 0.0 {
-        out.push(("擺臂樞軸距離", mm(d.pivot)));
+        out.push(mm(if plan.spec.cam == CamKind::Index { "兩軸的距離" } else { "擺臂樞軸距離" }, d.pivot));
     }
     if d.face > 0.0 {
-        out.push(("平底直徑", mm(2.0 * d.face)));
+        out.push(mm(if d.twin > 0.0 { "平面寬度" } else { "平底直徑" }, 2.0 * d.face));
     }
-    out.push(("行程", format!("{}{space}{unit}", plain(plan.course.range[1] * k, 3))));
+    if d.shoe[1] > 0.0 {
+        out.push(mm("平底長度", d.shoe[1] - d.shoe[0]));
+    }
+    let stroke = plan.course.range[1] * k;
+    out.push(if plan.spec.oscillating() { deg("行程", stroke) } else { mm("行程", stroke) });
     if plan.spec.follower.tip != Tip::Flat {
-        let mark = if peaks.pressure_angle > peaks.wanted + 1e-6 { "⚠" } else { "✔" };
-        out.push(("最大壓力角", format!("{:.1}° {mark} (目標 {}°)", peaks.pressure_angle.to_degrees(), plain(peaks.wanted.to_degrees(), 1))));
+        let mark = if peaks.pressure_angle > peaks.wanted + 1e-3 { "⚠" } else { "✔" };
+        let (largest, wanted) = (peaks.pressure_angle.to_degrees(), peaks.wanted.to_degrees());
+        out.push(Item {
+            name: "最大壓力角",
+            text: format!("{largest:.1}° {mark} (目標 {}°)", plain(wanted, 1)),
+            cells: vec![("最大壓力角", largest, "°".into()), ("目標壓力角", wanted, "°".into())],
+        });
     }
     // of a groove the unrolled middle
-    let bend = |v: f64| if v < 1e6 { format!("{v:.2} mm") } else { "無".into() };
-    if plan.spec.cam == CamKind::Barrel {
-        out.push((if plan.spec.ridged() { "凸脊最小曲率半徑" } else { "溝槽最小曲率半徑" }, bend(peaks.convex)));
+    let bend = |name, v: f64| item(name, if v < 1e6 { format!("{v:.2} mm") } else { "無".into() }, v, "mm");
+    if let Form::Barrel(t) = &plan.form {
+        out.push(bend(if t.rib.is_some() { "凸脊最小曲率半徑" } else if t.foot.is_some() { "端面最小曲率半徑" } else { "溝槽最小曲率半徑" }, peaks.convex));
     } else {
-        out.push(("凸部最小曲率半徑", bend(peaks.convex)));
-        out.push(("凹部最小曲率半徑", bend(peaks.hollow)));
+        out.push(bend("凸部最小曲率半徑", peaks.convex));
+        out.push(bend("凹部最小曲率半徑", peaks.hollow));
     }
-    out.push(("最大速度", format!("{} {unit}/s", short(peaks.velocity * k))));
-    out.push(("最大加速度", format!("{} {unit}/s²", short(peaks.acceleration * k))));
-    out.push(("最大躍度", format!("{} {unit}/s³", short(peaks.jerk * k))));
+    for (name, v, per) in [("最大速度", peaks.velocity, "s"), ("最大加速度", peaks.acceleration, "s²"), ("最大躍度", peaks.jerk, "s³")] {
+        let unit = format!("{unit}/{per}");
+        out.push(item(name, format!("{} {unit}", short(v * k)), v * k, &unit));
+    }
+    let l = &plan.loads;
+    if let Some([rate, preload]) = l.spring {
+        out.push(item("彈簧係數", format!("{} N/mm", plain(rate, 3)), rate, "N/mm"));
+        out.push(item("彈簧預壓", format!("{} N", plain(preload, 2)), preload, "N"));
+    }
+    out.push(item("最大接觸力", format!("{} N", short(l.normal.0)), l.normal.0, "N"));
+    if let Some((stress, _)) = l.stress {
+        let mark = if stress > l.allowable { "⚠" } else { "✔" };
+        out.push(Item {
+            name: "最大接觸應力",
+            text: format!("{} MPa {mark} (≤ {})", short(stress), short(l.allowable)),
+            cells: vec![("最大接觸應力", stress, "MPa".into()), ("容許接觸應力", l.allowable, "MPa".into())],
+        });
+    }
+    // small cams need little
+    let (drive, _, per) = plan.drive();
+    let torque = |v: f64| if per == "N" { (short(v), per) } else if l.torque[0].0.max(-l.torque[1].0) < 1.0 { (short(1000.0 * v), "N·mm") } else { (short(v), "N·m") };
+    let ([most, least], unit) = (l.torque.map(|t| torque(t.0).0), torque(0.0).1);
+    let text = format!("{most} ~ {least} {unit}");
+    let names = if per == "N" { ["最大推動力", "最小推動力"] } else { ["最大驅動扭矩", "最小驅動扭矩"] };
+    out.push(Item { name: drive, text, cells: vec![(names[0], l.torque[0].0, per.into()), (names[1], l.torque[1].0, per.into())] });
     if let Some(v) = volume {
-        out.push(("凸輪體積", format!("{:.2} cm³", v / 1000.0)));
-        out.push(("重量 (鋼)", format!("{:.3} kg", v * 7.85e-6)));
+        out.push(item("凸輪體積", format!("{:.2} cm³", v / 1000.0), v / 1000.0, "cm³"));
+        out.push(item("凸輪重量", format!("{:.3} kg", plan.mass(v)), plan.mass(v), "kg"));
+        out.push(Item { name: "凸輪材料", text: plan.spec.load.cam_material.label_zh().into(), cells: Vec::new() });
     }
     out
+}
+
+/// Shows the calculated values in as many columns as fit, then warnings and notes.
+pub(super) fn results_ui(ui: &mut Ui, plan: &Plan, volume: Option<f64>) {
+    const GAP: f32 = 8.0;
+    let values = results(plan, volume);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let wide = |text: &str| ui.painter().layout_no_wrap(text.into(), font.clone(), INK).size().x;
+    let widths: Vec<[f32; 2]> = values.iter().map(|i| [wide(i.name), wide(&i.text)]).collect();
+    let most = |items: &[[f32; 2]], k: usize| items.iter().map(|w| w[k]).fold(0.0, f32::max);
+    let needed = |rows: usize| widths.chunks(rows).map(|c| most(c, 0) + most(c, 1) + GAP).sum::<f32>() + 2.5 * GAP * widths.len().div_ceil(rows).saturating_sub(1) as f32;
+    let rows = (1..=4).rev().map(|columns| values.len().div_ceil(columns)).find(|rows| needed(*rows) <= ui.available_width()).unwrap_or(values.len());
+    egui::Grid::new("results").spacing([GAP, 3.0]).show(ui, |ui| {
+        for row in 0..rows {
+            for (column, item) in values.iter().skip(row).step_by(rows).enumerate() {
+                if column > 0 {
+                    ui.add_space(0.5 * GAP);
+                }
+                ui.weak(item.name);
+                ui.label(RichText::new(&item.text).strong());
+            }
+            ui.end_row();
+        }
+    });
+    ui.add_space(3.0);
+    for w in &plan.msg.warnings {
+        ui.colored_label(super::WARN, format!("⚠ {w}"));
+    }
+    for n in &plan.msg.notes {
+        ui.weak(format!("• {n}"));
+    }
 }
 
 #[cfg(test)]

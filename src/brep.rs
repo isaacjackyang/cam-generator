@@ -29,6 +29,9 @@ pub enum Surface {
     Cylinder { origin: V3, axis: V3, xdir: V3, radius: f64 },
     /// `radius` at the origin; it grows in the direction of `axis`.
     Cone { origin: V3, axis: V3, xdir: V3, radius: f64, half_angle: f64 },
+    Sphere { origin: V3, axis: V3, xdir: V3, radius: f64 },
+    /// Around `axis`; the middle of the tube is `major` away from it.
+    Torus { origin: V3, axis: V3, xdir: V3, major: f64, minor: f64 },
     BSpline(BSplineSurface),
 }
 
@@ -39,6 +42,8 @@ pub enum FaceMesh {
     Grid { g: Vec<Vec<V3>>, flip: bool },
     /// Planar face: triangulate the loops in the plane.
     Planar,
+    /// Ready triangles that face outwards. Empty once the solid has its mesh.
+    Triangles { pts: Vec<V3>, tris: Vec<[u32; 3]> },
 }
 
 /// Oriented use of an edge in a loop: (edge index, forward?).

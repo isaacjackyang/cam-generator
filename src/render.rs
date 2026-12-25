@@ -117,12 +117,13 @@ impl Scene {
             Body { tris, edges, color: part_color(part.name) }
         });
         let bodies = bodies.collect();
-        const POSITIONS: usize = 24;
+        const POSITIONS: usize = 25;
+        let slides = m.plan.spec.cam == CamKind::Linear;
         let mut around = [Vec::new(), Vec::new()];
-        let poses: Vec<Vec<Placement>> = (0..POSITIONS).map(|k| m.places(TAU * k as f64 / POSITIONS as f64)).collect();
+        let poses: Vec<Vec<Placement>> = (0..POSITIONS).map(|k| m.places((TAU - 1e-9) * k as f64 / (POSITIONS - 1) as f64)).collect();
         for (i, part) in m.parts.iter().enumerate() {
             let (lo, hi) = part.mesh.bbox();
-            if i == 0 {
+            if i == 0 && !slides {
                 let r = part.mesh.faces.iter().flat_map(|f| &f.pts).map(|p| p.xy_norm()).fold(0.0, f64::max);
                 let rim = (0..48).map(|k| V3::X.rot_z(TAU * k as f64 / 48.0) * r);
                 around[0].extend(rim.flat_map(|p| [f3(p.with_z(lo.z)), f3(p.with_z(hi.z))]));
@@ -134,7 +135,7 @@ impl Scene {
                 z: if k & 4 == 0 { lo.z } else { hi.z },
             });
             let corners: Vec<V3> = corners.collect();
-            around[1].extend(poses.iter().flat_map(|p| corners.iter().map(|c| f3(p[i].apply(*c)))));
+            around[i.min(1)].extend(poses.iter().flat_map(|p| corners.iter().map(|c| f3(p[i].apply(*c)))));
         }
         let mut lo = [f32::MAX; 3];
         let mut hi = [f32::MIN; 3];

@@ -65,10 +65,21 @@ fn all_kinds() {
     let mut h = open(SIZE, None);
     enter(&mut h, "厚度 t", 9.0);
     enter(&mut h, "滾子直徑 dr", 14.0);
-    for kind in [CamKind::Conjugate, CamKind::Groove, CamKind::Barrel, CamKind::Plate] {
+    enter(&mut h, "孔徑 B", 11.0);
+    click(&mut h, "螺絲孔");
+    let has = |h: &Harness<'static, App>, label: &str| h.query_all_by_label(label).any(|n| n.accesskit_node().role() != Role::Label);
+    for kind in CamKind::ALL.into_iter().rev() {
         click(&mut h, kind.label_zh());
-        assert_eq!((spec(&h).cam, spec(&h).follower.roller_diameter), (kind, 14.0));
-        if kind != CamKind::Barrel {
+        let s = spec(&h);
+        assert_eq!((s.cam, s.follower.roller_diameter), (kind, 14.0));
+        // what a sliding plate does not have comes back with the next kind
+        assert_eq!((s.bore.enabled, has(&h, "軸孔")), (kind != CamKind::Linear, kind != CamKind::Linear), "{kind:?}");
+        assert!(kind == CamKind::Linear || s.bore.size == 11.0);
+        let bolted = !matches!(kind, CamKind::Linear | CamKind::Barrel | CamKind::Cone | CamKind::Sphere | CamKind::Index);
+        assert_eq!((s.bolts.enabled, has(&h, "螺絲孔")), (bolted, bolted), "{kind:?}");
+        let both = matches!(kind, CamKind::Plate | CamKind::Conjugate | CamKind::Groove | CamKind::Barrel | CamKind::End);
+        assert_eq!(has(&h, "擺動"), both, "{kind:?}");
+        if both {
             click(&mut h, "擺動");
             assert!(spec(&h).oscillating());
             click(&mut h, "右側");
@@ -79,6 +90,71 @@ fn all_kinds() {
     for (label, tip) in [("平底", Tip::Flat), ("尖端", Tip::Knife), ("滾子", Tip::Roller)] {
         click(&mut h, label);
         assert_eq!(spec(&h).follower.tip, tip);
+    }
+}
+
+/// The inputs that only some kinds have change the parameters they belong to.
+#[test]
+fn sizes_of_the_other_kinds() {
+    let mut h = open(SIZE, None);
+    click(&mut h, "等寬等徑凸輪");
+    click(&mut h, "滾子（等徑）");
+    enter(&mut h, "框架間隙", 0.2);
+    assert_eq!((spec(&h).follower.tip, spec(&h).body.clearance), (Tip::Roller, 0.2));
+    assert_eq!(spec(&h).motion.segments.iter().map(|s| s.angle).sum::<f64>(), 180.0);
+    h.get_by_label("合計 180°");
+    click(&mut h, "移動凸輪");
+    click(&mut h, "全長行程 T 自動");
+    assert!(spec(&h).body.base_height == 0.0 && spec(&h).body.travel > 50.0, "{:?}", spec(&h).body);
+    click(&mut h, "底部高度 Hb 自動");
+    enter(&mut h, "底部高度 Hb", 25.0);
+    assert_eq!(spec(&h).body.base_height, 25.0);
+    click(&mut h, "圓錐凸輪");
+    enter(&mut h, "錐面角度", 45.0);
+    assert_eq!(spec(&h).body.cone_angle, 45.0);
+    click(&mut h, "端面凸輪");
+    click(&mut h, "管壁厚度 dg 自動");
+    enter(&mut h, "底板厚度 t", 10.0);
+    assert!(spec(&h).body.groove_depth > 0.0 && spec(&h).body.thickness == 10.0);
+    click(&mut h, "分度凸輪");
+    enter(&mut h, "工位數", 6.0);
+    click(&mut h, "弧面式");
+    assert_eq!((spec(&h).body.stations, spec(&h).body.index_form), (6, IndexForm::Globoidal));
+    click(&mut h, "轉盤半徑 自動");
+    assert!(spec(&h).follower.arm_length > 20.0);
+    // the size of the other form is chosen again
+    click(&mut h, "圓柱式");
+    assert_eq!(spec(&h).follower.arm_length, 0.0);
+    assert_eq!(h.state().error(), None);
+}
+
+/// Motions over half a turn and those of a turret do not replace those of the other kinds.
+#[test]
+fn motions_stay_with_their_kinds() {
+    let mut h = open(SIZE, None);
+    enter(&mut h, "第 1 段角度", 90.0);
+    let turn = spec(&h).motion.segments;
+    click(&mut h, "分度凸輪");
+    assert!(spec(&h).motion.segments.windows(2).all(|w| w[1].to >= w[0].to));
+    click(&mut h, "等寬等徑凸輪");
+    enter(&mut h, "第 2 段終點位置", 12.0);
+    enter(&mut h, "第 3 段終點位置", 12.0);
+    click(&mut h, "溝槽凸輪");
+    assert_eq!(spec(&h).motion.segments, turn);
+    click(&mut h, "等寬等徑凸輪");
+    assert_eq!(spec(&h).motion.segments[2].to, 12.0);
+    // a table can be read for each of them
+    for kind in [CamKind::Constant, CamKind::Linear, CamKind::Index, CamKind::Sphere] {
+        click(&mut h, kind.label_zh());
+        let dir = std::env::temp_dir().join(format!("cam-gen-table-{}", std::process::id()));
+        let path = dir.join("motion.csv");
+        h.state_mut().export_table_to(&path);
+        settle(&mut h);
+        h.state_mut().import_from(&path);
+        settle(&mut h);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(spec(&h).motion.source == MotionSource::Diagram && h.state().error().is_none(), "{kind:?} {:?}", h.state().error());
+        click(&mut h, "分段設定");
     }
 }
 
@@ -125,6 +201,68 @@ fn conjugate_grooves() {
         assert_eq!(spec(&h).body.clearance, 0.05);
     }
 }
+
+/// Asks before parameters are thrown away that have not been saved.
+#[test]
+fn unsaved_parameters_are_not_lost() {
+    let mut h = open(SIZE, None);
+    let asked = |h: &Harness<'static, App>| h.query_by_label("設定還沒有儲存").is_some();
+    // nothing has been changed
+    click(&mut h, "重設此類型");
+    assert!(!asked(&h));
+    enter(&mut h, "厚度 t", 9.0);
+    click(&mut h, "重設此類型");
+    assert!(asked(&h));
+    click(&mut h, "取消");
+    assert!(!asked(&h) && spec(&h).body.thickness == 9.0);
+    click(&mut h, "重設此類型");
+    click(&mut h, "不儲存，直接重設");
+    assert!(!asked(&h) && spec(&h).body.thickness == 12.0);
+    // the same when the window is closed, also for a kind that is not on screen
+    let close = |h: &mut Harness<'static, App>| {
+        let events = |h: &mut Harness<'static, App>, e| h.input_mut().viewports.entry(egui::ViewportId::ROOT).or_default().events = e;
+        events(h, vec![egui::ViewportEvent::Close]);
+        h.step();
+        events(h, vec![]);
+        h.run_steps(3);
+    };
+    close(&mut h);
+    assert!(!asked(&h));
+    enter(&mut h, "厚度 t", 9.0);
+    click(&mut h, "圓柱凸輪");
+    close(&mut h);
+    assert!(asked(&h));
+    h.get_by_label("盤形凸輪：關閉視窗後，修改過的設定會消失。");
+    click(&mut h, "取消");
+    // a saved file is enough
+    click(&mut h, "盤形凸輪");
+    let path = std::env::temp_dir().join(format!("cam-gen-saved-{}.json", std::process::id()));
+    assert!(h.state_mut().save_spec_to(&path));
+    std::fs::remove_file(path).unwrap();
+    close(&mut h);
+    assert!(!asked(&h));
+}
+
+/// The window goes on while dimensions take long.
+#[test]
+fn long_calculations_do_not_stop_the_window() {
+    let mut h = open(SIZE, None);
+    let slow = SLOW.replace('\n', "");
+    let slow: CamSpec = serde_json::from_str(&slow).unwrap();
+    let t0 = Instant::now();
+    h.state_mut().set_spec(slow);
+    h.step();
+    assert!(t0.elapsed() < Duration::from_millis(1500), "{:?}", t0.elapsed());
+    // a new value ends the calculation
+    h.state_mut().set_spec(CamSpec::default());
+    settle(&mut h);
+    assert!(h.state().error().is_none() && t0.elapsed() < Duration::from_secs(20), "{:?}", t0.elapsed());
+}
+
+/// Has to try many sizes.
+const SLOW: &str = r#"{"cam":"groove","follower":{"movement":"oscillating","roller_diameter":3,"arm_length":300},
+"motion":{"segments":[{"angle":50,"to":0,"law":"constant_velocity"},{"angle":1,"to":14.78,"law":"poly_4567"},{"angle":175,"to":24.9},{"angle":48,"to":28.8},{"angle":86,"to":19.9}]},
+"body":{"conjugate":true,"conjugate_form":"ridge","thickness":24,"clearance":0}}"#;
 
 /// Presses the left button at the first of these places in the canvas, moves over the others and releases it. The places are cam
 /// angles [deg] and shares of the height from below.
@@ -192,6 +330,103 @@ fn a_motion_can_be_drawn() {
     assert_eq!(spec(&h).motion.segments, Motion::default().segments);
 }
 
+/// Labels to click for every type of cam and follower, one after the other.
+const TYPES: [(&str, &[&str]); 34] = [
+    ("plate_roller", &["盤形凸輪", "直動", "滾子"]),
+    ("plate_flat", &["平底"]),
+    ("plate_knife", &["尖端"]),
+    ("plate_knife_arm", &["擺動"]),
+    ("plate_arm", &["滾子"]),
+    ("plate_flat_arm", &["平底"]),
+    ("constant_breadth", &["等寬等徑凸輪", "平面（等寬）"]),
+    ("constant_diameter", &["滾子（等徑）"]),
+    ("conjugate", &["共軛凸輪", "直動"]),
+    ("conjugate_arm", &["擺動"]),
+    ("groove", &["溝槽凸輪", "直動", "單滾子"]),
+    ("groove_arm", &["擺動"]),
+    ("groove_conjugate_arm", &["共軛雙滾子", "階梯溝槽"]),
+    ("groove_conjugate", &["直動"]),
+    ("groove_ridge", &["凸脊夾持"]),
+    ("groove_ridge_arm", &["擺動"]),
+    ("linear", &["移動凸輪", "滾子"]),
+    ("linear_knife", &["尖端"]),
+    ("barrel", &["圓柱凸輪", "直動", "單滾子"]),
+    ("barrel_conjugate", &["共軛雙滾子", "階梯溝槽"]),
+    ("barrel_ridge", &["凸脊夾持"]),
+    ("barrel_ridge_arm", &["擺動"]),
+    ("barrel_conjugate_arm", &["階梯溝槽"]),
+    ("barrel_arm", &["單滾子"]),
+    ("end", &["端面凸輪", "直動"]),
+    ("end_arm", &["擺動"]),
+    ("cone", &["圓錐凸輪", "單滾子"]),
+    ("cone_conjugate", &["共軛雙滾子", "階梯溝槽"]),
+    ("cone_ridge", &["凸脊夾持"]),
+    ("sphere", &["球面凸輪", "單滾子"]),
+    ("sphere_conjugate", &["共軛雙滾子", "階梯溝槽"]),
+    ("sphere_ridge", &["凸脊夾持"]),
+    ("index_cylindrical", &["分度凸輪", "圓柱式"]),
+    ("index_globoidal", &["弧面式"]),
+];
+
+/// The diagram stays when another type is chosen, and can be drawn on in each of them. `done` sees the window for every type.
+fn draw_with(types: &[(&str, &[&str])], mut done: impl FnMut(&mut Harness<'static, App>, &str)) {
+    let mut h = open(SIZE, None);
+    click(&mut h, "手繪位置圖");
+    click(&mut h, "手繪");
+    // motions over half a turn and those of a turret are others
+    let own = |s: &CamSpec| match s.cam {
+        CamKind::Constant => 1,
+        CamKind::Index => 2,
+        _ => 0,
+    };
+    let mut before = vec![spec(&h).motion.diagram, Diagram::default(), Diagram::default()];
+    for (i, (name, labels)) in types.iter().enumerate() {
+        labels.iter().for_each(|l| click(&mut h, l));
+        let s = spec(&h);
+        let known = &mut before[own(&s)];
+        assert!(s.motion.source == MotionSource::Diagram && (s.motion.diagram == *known || known.points.is_empty()), "{name}");
+        let shift = (i % 8) as f32;
+        let wave = |t: f32| if s.cam == CamKind::Index { (20.0 + shift + 80.0 * t, 0.12 + 0.55 * t) } else { (185.0 + shift + 110.0 * t, 0.78 - 0.6 * t + 0.08 * (6.0 * t + shift).sin()) };
+        let line: Vec<(f32, f32)> = (0..=40).map(|k| wave(k as f32 / 40.0)).collect();
+        drag(&mut h, &line);
+        assert_ne!(spec(&h).motion.diagram, s.motion.diagram, "{name}");
+        *known = spec(&h).motion.diagram;
+        assert_eq!(h.state().error(), None, "{name}: {:?}", known.points);
+        done(&mut h, name);
+    }
+}
+
+#[test]
+fn every_type_can_be_drawn_1() {
+    draw_with(&TYPES[..10], |_, _| ());
+}
+
+#[test]
+fn every_type_can_be_drawn_2() {
+    draw_with(&TYPES[10..18], |_, _| ());
+}
+
+#[test]
+fn every_type_can_be_drawn_3() {
+    draw_with(&TYPES[18..26], |_, _| ());
+}
+
+#[test]
+fn every_type_can_be_drawn_4() {
+    draw_with(&TYPES[26..], |_, _| ());
+}
+
+#[test]
+#[ignore = "writes pictures"]
+fn pictures_of_drawn_motions() {
+    std::thread::scope(|scope| {
+        // a part begins where the labels name everything
+        for part in [&TYPES[..10], &TYPES[10..18], &TYPES[18..26], &TYPES[26..]] {
+            scope.spawn(move || draw_with(part, |h, name| save(h, &format!("drawn_{name}"))));
+        }
+    });
+}
+
 #[test]
 fn the_motion_can_be_edited() {
     let mut h = open(SIZE, None);
@@ -218,13 +453,29 @@ fn the_cam_turns_and_files_are_written() {
     assert!(h.state().angle() != before);
     click(&mut h, "⏸ 暫停");
     let dir = std::env::temp_dir().join(format!("cam-gen-gui-{}", std::process::id()));
-    for ext in ["STEP", "STL", "DXF", "CSV"] {
-        click(&mut h, ext);
-        let path = dir.join(format!("凸輪.{}", ext.to_lowercase()));
+    let write = |h: &mut Harness<'static, App>, name: &str| {
+        let path = dir.join(name);
         h.state_mut().export_to(&path);
-        settle(&mut h);
-        assert!(std::fs::metadata(&path).unwrap().len() > 1000, "{ext}");
+        settle(h);
+        std::fs::read(&path)
+    };
+    for label in ["STEP", "STL", "DXF", "G-code", "PDF", "PNG", "SVG", "運動與輪廓 CSV", "計算結果 CSV"] {
+        click(&mut h, label);
+        assert!(write(&mut h, label).unwrap().len() > 400, "{label}");
     }
+    // only what is ticked
+    click(&mut h, "SVG");
+    for label in ["輸出位置", "輸出加速度", "輸出躍度", "輸出接觸力", "輸出扭矩", "輸出尺寸圖", "輸出計算結果"] {
+        click(&mut h, label);
+    }
+    let text = String::from_utf8(write(&mut h, "some.svg").unwrap()).unwrap();
+    let found = ["位置 s", "速度 v", "加速度 a", "躍度 j", "壓力角 α", "計算結果"].map(|t| text.contains(&format!(">{t}")));
+    assert_eq!(found, [false, true, false, false, true, false]);
+    for label in ["輸出速度", "輸出壓力角"] {
+        click(&mut h, label);
+    }
+    assert!(write(&mut h, "nothing.svg").is_err());
+    h.get_by_label("無法匯出：請至少勾選一項內容");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -240,9 +491,11 @@ fn save(h: &mut Harness<'static, App>, name: &str) {
 #[test]
 #[ignore]
 fn pictures_of_all_examples() {
-    for e in Example::ALL {
-        save(&mut open(SIZE, Some(e.spec())), e.key());
-    }
+    std::thread::scope(|scope| {
+        for part in Example::ALL.chunks(6) {
+            scope.spawn(move || part.iter().for_each(|e| save(&mut open(SIZE, Some(e.spec())), e.key())));
+        }
+    });
 }
 
 #[test]
@@ -272,4 +525,8 @@ fn pictures_of_options() {
     save(&mut h, "diagram");
     click(&mut h, "放大");
     save(&mut h, "diagram_large");
+    let mut h = open(SIZE, Some(Example::Groove.spec()));
+    click(&mut h, "PDF");
+    click(&mut h, "輸出躍度");
+    save(&mut h, "page");
 }

@@ -239,6 +239,14 @@ fn write_solid(w: &mut W, s: &Solid, name: &str) -> usize {
                 let ax = w.axis2(*origin, *axis, *xdir);
                 w.add(format!("CONICAL_SURFACE('',#{ax},{},{})", real(*radius), ratio(*half_angle)))
             }
+            Surface::Sphere { origin, axis, xdir, radius } => {
+                let ax = w.axis2(*origin, *axis, *xdir);
+                w.add(format!("SPHERICAL_SURFACE('',#{ax},{})", real(*radius)))
+            }
+            Surface::Torus { origin, axis, xdir, major, minor } => {
+                let ax = w.axis2(*origin, *axis, *xdir);
+                w.add(format!("TOROIDAL_SURFACE('',#{ax},{},{})", real(*major), real(*minor)))
+            }
             Surface::BSpline(b) => {
                 let rows: Vec<String> = b
                     .ctrl

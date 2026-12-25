@@ -2,7 +2,7 @@
 
 use crate::agent;
 use crate::gui;
-use crate::model::Format;
+use crate::model::{Content, Format};
 use crate::params::{CamSpec, Example};
 use crate::render::View;
 use clap::{CommandFactory, Parser, Subcommand};
@@ -53,12 +53,24 @@ enum Cmd {
         #[arg(long, default_value_t = 10.0)]
         step: f64,
     },
-    /// Generate a STEP, STL, DXF or CSV file from a spec
+    /// Put the motion of a table (CSV or text file with cam angles and positions) into a spec
+    Import {
+        /// File with the table
+        #[arg(long)]
+        motion: PathBuf,
+        /// Spec whose motion is replaced: JSON file path, inline JSON, or "-" for stdin
+        #[arg(long)]
+        spec: String,
+        /// Parameter file to write (default: print the spec)
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+    },
+    /// Generate a STEP, STL, DXF, G-code or CSV file, or a page with charts, values and a drawing, from a spec
     Generate {
         /// Spec: JSON file path, inline JSON, or "-" for stdin
         #[arg(long)]
         spec: String,
-        /// Output file (.step/.stp, .stl, .dxf or .csv)
+        /// Output file (.step/.stp, .stl, .dxf, .nc, .csv, .pdf, .png or .svg)
         #[arg(long, short)]
         out: PathBuf,
         /// Output format (default: from the file extension, else step)
@@ -67,6 +79,9 @@ enum Cmd {
         /// STEP and STL: also write the follower
         #[arg(long)]
         follower: bool,
+        /// PDF, PNG and SVG: charts and values on the page, separated by commas (default: all)
+        #[arg(long, value_enum, value_delimiter = ',')]
+        show: Vec<Content>,
         /// STL chord tolerance in mm (default: from the size of the cam)
         #[arg(long)]
         tolerance: Option<f64>,
@@ -151,8 +166,16 @@ pub fn main() -> ExitCode {
         Some(Cmd::Schema) => print_result(Ok(agent::schema_of::<CamSpec>())),
         Some(Cmd::Info { spec }) => print_result(agent::load_spec(&spec).and_then(|s| agent::calculate(&s))),
         Some(Cmd::Table { spec, step }) => print_result(agent::load_spec(&spec).and_then(|s| agent::positions(&s, step))),
-        Some(Cmd::Generate { spec, out, format, follower, tolerance }) => {
-            print_result(agent::load_spec(&spec).and_then(|s| agent::generate(&s, &out, format, follower, tolerance)))
+        Some(Cmd::Import { motion, spec, out }) => print_result(agent::load_spec(&spec).and_then(|s| agent::with_motion(s, &motion)).and_then(|mut v| {
+            if let Some(out) = out {
+                let spec: CamSpec = serde_json::from_value(v["spec"].take()).map_err(|e| e.to_string())?;
+                agent::write_spec(&spec, &out)?;
+                v["spec"] = out.display().to_string().into();
+            }
+            Ok(v)
+        })),
+        Some(Cmd::Generate { spec, out, format, follower, show, tolerance }) => {
+            print_result(agent::load_spec(&spec).and_then(|s| agent::generate(&s, &out, format, follower, show, tolerance)))
         }
         Some(Cmd::Render { spec, out, view, width, height, angle, cam_only }) => {
             let shot = agent::Shot { view, size: (width, height), angle, follower: !cam_only };

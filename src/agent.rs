@@ -1,8 +1,10 @@
 //! Agent-facing interfaces: the command line (JSON in / JSON out) and an MCP server over stdio.
 
-use crate::model::{write_file, Format, Model};
+use crate::import::{self, Imported};
+use crate::model::{file_format, write_file, Content, Format, Model, Output};
 use crate::motion::Drawn;
 use crate::params::*;
+use crate::spatial::{Body, Way};
 use crate::plan::{BoreShapeOf, Form, Plan};
 use crate::render::{render_png, View};
 use schemars::JsonSchema;
@@ -51,6 +53,22 @@ pub fn read_spec(path: &Path) -> Result<CamSpec, String> {
     parse_spec(&text.map_err(|e| format!("{}: {e}", path.display()))?)
 }
 
+/// Reads a table with cam angles and positions, for the position diagram.
+pub fn import_motion(path: &Path, cycle: Cycle) -> Result<Imported, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // names in an old encoding do no harm
+    let text = decode(&bytes).unwrap_or_else(|_| String::from_utf8_lossy(&bytes).into_owned());
+    import::motion(&text, cycle)
+}
+
+/// The spec with the motion of a table, and what has been read.
+pub fn with_motion(mut spec: CamSpec, path: &Path) -> Result<Value, String> {
+    let got = import_motion(path, spec.cam.cycle())?;
+    let text = got.text(spec.unit());
+    (spec.motion.source, spec.motion.diagram) = (MotionSource::Diagram, got.diagram);
+    Ok(json!({ "ok": true, "rows": got.rows, "stroke": r(got.stroke), "largest_deviation": r(got.deviation), "note": text, "spec": spec }))
+}
+
 /// Write a parameter file, which the window, the command line and the MCP server can read.
 pub fn write_spec(spec: &CamSpec, path: &Path) -> Result<(), String> {
     write_file(path, serde_json::to_string_pretty(spec).map_err(|e| e.to_string())?.as_bytes())
@@ -86,7 +104,11 @@ pub fn report(plan: &Plan, model: Option<&Model>) -> Value {
                 set("thickness_of_each_cam", 0.5 * (d.length - c.gap));
                 set("gap_between_cams", c.gap);
             }
-            set("base_diameter", 2.0 * d.base);
+            if d.travel > 0.0 {
+                set("base_height", d.base);
+            } else {
+                set("base_diameter", 2.0 * d.base);
+            }
             if d.roller > 0.0 {
                 set("prime_circle_diameter", 2.0 * d.prime);
             }
@@ -105,17 +127,26 @@ pub fn report(plan: &Plan, model: Option<&Model>) -> Value {
             }
         }
         Form::Barrel(t) if t.rib.is_some() => {
-            set("outer_diameter", 2.0 * t.outer);
-            set("core_diameter", 2.0 * t.floor);
+            set("outer_diameter", plan.outer_diameter());
+            if matches!(t.body, Body::Cylinder) {
+                set("core_diameter", 2.0 * t.floor);
+            }
             set("ridge_height", t.outer - t.floor);
             set("smallest_ridge_thickness", d.ridge);
-            set("roller_a_lowest_z", t.z0);
+            if t.index.is_none() {
+                set("roller_a_lowest_z", t.center(0.0, 0.0, 0.0).y);
+            }
+        }
+        Form::Barrel(t) if t.foot.is_some() => {
+            set("outer_diameter", 2.0 * t.outer);
+            set("inner_diameter", 2.0 * t.floor);
+            set("roller_lowest_z", t.pose(0.0, 0.0).start.z);
         }
         Form::Barrel(t) => {
-            set("outer_diameter", 2.0 * t.outer);
+            set("outer_diameter", plan.outer_diameter());
             set("groove_depth", t.outer - t.floor);
             set("groove_width", 2.0 * t.half + t.step.map_or(0.0, |s| s.relief));
-            set("groove_center_lowest_z", t.z0);
+            set("groove_center_lowest_z", t.pose(0.0, 0.0).point(t.outer).z);
         }
     }
     let step = plan.step();
@@ -136,7 +167,7 @@ pub fn report(plan: &Plan, model: Option<&Model>) -> Value {
     }
     if let Some(m) = model {
         set("volume_cm3", m.volume() / 1000.0);
-        set("mass_steel_kg", m.volume() * 7.85e-6);
+        set("mass_kg", plan.mass(m.volume()));
     }
     let k = if spec.oscillating() { 180.0 / std::f64::consts::PI } else { 1.0 };
     let unit = if spec.oscillating() { "deg" } else { "mm" };
@@ -152,13 +183,41 @@ pub fn report(plan: &Plan, model: Option<&Model>) -> Value {
     } else if let Form::Barrel(t) = &plan.form
         && let Some(c) = t.rib
     {
-        follower["roller_spacing"] = r(c.spacing);
+        follower["roller_spacing"] = r(c.spacing * k);
+    }
+    if let Form::Barrel(t) = &plan.form
+        && let (Some(index), Way::Swing { pivot, .. }) = (t.index, t.ride.way)
+    {
+        follower["stations"] = index.rollers.into();
+        let at = if t.is_globoid() { pivot.y - 0.5 * (t.outer + t.floor) } else { pivot.dist(t.ride.start) };
+        follower["turret_radius"] = r(at);
+    }
+    if d.travel > 0.0 {
+        follower["cam_travel"] = r(d.travel);
+    }
+    if d.twin > 0.0 {
+        follower["distance_between_contacts"] = r(d.twin);
     }
     if d.pivot > 0.0 {
         follower["pivot_distance"] = r(d.pivot);
     }
     if d.face > 0.0 {
         follower["flat_face_diameter"] = r(2.0 * d.face);
+    }
+    let l = &plan.loads;
+    let at = |(v, a): (f64, f64)| json!({ "value": r(v), "at_deg": r(a.to_degrees()) });
+    let mut loads = json!({
+        "cam_material": spec.load.cam_material,
+        "follower_material": spec.load.follower_material,
+        "max_contact_force_N": at(l.normal),
+        "max_contact_stress_MPa": l.stress.map(at),
+        "allowable_contact_stress_MPa": r(l.allowable),
+        "without": "friction",
+    });
+    let names = if d.travel > 0.0 { ["max_push_force_N", "min_push_force_N"] } else { ["max_torque_Nm", "min_torque_Nm"] };
+    names.into_iter().zip(l.torque).for_each(|(name, t)| loads[name] = at(t));
+    if let Some([rate, preload]) = l.spring {
+        loads["spring"] = json!({ "rate_N_per_mm": r(rate), "preload_N": r(preload) });
     }
     let mut notes = plan.msg.notes.clone();
     let m = &spec.motion;
@@ -178,15 +237,16 @@ pub fn report(plan: &Plan, model: Option<&Model>) -> Value {
         "acceleration_jumps_at_deg": plan.jumps().iter().map(|a| r(a.to_degrees())).collect::<Vec<_>>(),
     });
     if m.source == MotionSource::Diagram
-        && let Ok(d) = Drawn::new(&m.diagram, 1.0)
+        && let Ok(d) = Drawn::of(&m.diagram, 1.0, spec.cam.cycle())
     {
-        motion["rounding_at_points_deg"] = d.rounding.iter().map(|a| r(a[0].max(a[1]).to_degrees())).collect();
+        motion["rounding_at_points_deg"] = d.rounding.iter().take(m.diagram.points.len()).map(|a| r(a[0].max(a[1]).to_degrees())).collect();
     }
     json!({
         "cam": spec.cam,
         "size": size,
         "follower": follower,
         "motion": motion,
+        "loads": loads,
         "notes": notes,
         "warnings": plan.msg.warnings,
     })
@@ -226,14 +286,19 @@ pub fn positions(spec: &CamSpec, step: f64) -> Result<Value, String> {
     }))
 }
 
-pub fn generate(spec: &CamSpec, out: &Path, format: Option<Format>, follower: bool, tolerance: Option<f64>) -> Result<Value, String> {
-    let format = format.or_else(|| Format::from_path(out)).unwrap_or(Format::Step);
-    let mut path = out.to_path_buf();
-    if path.extension().is_none() {
-        path.set_extension(format.ext());
-    }
+/// Writes a file. A page shows everything if `show` is empty.
+pub fn generate(
+    spec: &CamSpec,
+    out: &Path,
+    format: Option<Format>,
+    follower: bool,
+    show: Vec<Content>,
+    tolerance: Option<f64>,
+) -> Result<Value, String> {
+    let (format, path) = file_format(out, format)?;
     let m = Model::of(spec, tolerance)?;
-    let file = m.export(&path, format, follower)?;
+    let show = if show.is_empty() { Content::ALL.into() } else { show };
+    let file = m.export(&path, &Output { format, follower, show })?;
     Ok(json!({ "ok": true, "format": format.ext(), "file": absolute(&file), "report": report(&m.plan, Some(&m)) }))
 }
 
@@ -287,12 +352,13 @@ pub fn picture(spec: &CamSpec, shot: Shot, out: Option<&Path>) -> Result<(Vec<u8
     if !shot.angle.is_finite() {
         return Err("angle must be a number".into());
     }
+    let out = out.map(|p| file_format(p, Some(Format::Png))).transpose()?.map(|f| f.1);
     let m = Model::of(spec, None)?;
     let png = render_png(&m, shot.view, shot.size, shot.angle.rem_euclid(360.0).to_radians(), shot.follower)?;
     let mut info = json!({ "ok": true, "notes": m.plan.msg.notes, "warnings": m.plan.msg.warnings });
     if let Some(p) = out {
-        write_file(p, &png)?;
-        info["file"] = absolute(p).into();
+        write_file(&p, &png)?;
+        info["file"] = absolute(&p).into();
     }
     Ok((png, info))
 }
@@ -358,12 +424,17 @@ struct GenArgs {
     /// the format when `format` is omitted.
     output_path: String,
     /// step (exact B-rep solid, for CAD), stl (triangle mesh, for 3D printing), dxf (2D outline for laser or wire cutting; barrel
-    /// cams: the unrolled groove) or csv (table of motion and outline).
+    /// cams: the unrolled groove), gcode (.nc, milling program with the settings of spec.machining: 3 axes, or a fourth one that turns
+    /// the cam), csv (table of motion and outline), results (CSV table of the calculated values), or pdf (A4), png
+    /// or svg (page with charts of the motion and forces, the calculated values and a drawing with dimensions, in Traditional Chinese).
     #[serde(default)]
     format: Option<Format>,
     /// step and stl: also write the roller and its arm or rod, in their positions at cam angle 0.
     #[serde(default)]
     follower: bool,
+    /// pdf, png and svg: which charts and values the page shows (default: all).
+    #[serde(default)]
+    show: Vec<Content>,
     /// STL chord tolerance in mm (default: from the size of the cam).
     #[serde(default)]
     tolerance: Option<f64>,
@@ -390,6 +461,16 @@ struct RenderArgs {
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct ImportArgs {
+    /// Cam spec whose motion is replaced, same format as in cam_calculate.
+    #[schemars(with = "serde_json::Map<String, Value>")]
+    spec: CamSpec,
+    /// Absolute path of the CSV or text file; ~ is the user's home folder.
+    path: String,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct LoadArgs {
     /// Absolute path of the parameter file (JSON); ~ is the user's home folder.
     path: String,
@@ -405,26 +486,36 @@ struct SaveArgs {
     output_path: String,
 }
 
-const INSTRUCTIONS: &str = "Cam generator. Workflow: 1) cam_example to get a valid spec: plate cams (the follower runs on the \
-outer edge) with a translating roller, flat face or knife edge or with a roller on a swinging arm; face cams with a closed groove; \
-barrel cams, whose groove moves a roller along the axis; conjugate cams: two plate cams in one piece with two rollers fixed to one \
-follower, so that it needs no spring (the first cam, A, lies in front and lifts, the second one, B, brings it back); groove and barrel cams become \
-conjugate, too, with body.conjugate = true: with body.conjugate_form \
-stepped it has a stepped groove in which two rollers on one stud touch opposite sides, with ridge a ridge that two equal rollers hold between each other; 2) edit it. motion.segments describes one turn: every segment has an angle \
-by which the cam turns, the position `to` at its end (mm, or degrees for an oscillating follower) and a law; the angles add up to 360, \
-the lowest position is 0, a segment that ends where the one before ended is a dwell, and the turn starts at the end position of the \
-last segment. Laws: cycloidal, modified_sine (heavy loads), modified_trapezoid (lowest peak acceleration), poly_345, poly_4567 are \
+const INSTRUCTIONS: &str = "Cam generator. Workflow: 1) cam_example to get a valid spec. Kinds of cams (field cam): plate (the follower runs on \
+the outer edge) with a roller, flat face or knife edge that moves along a line or on a swinging arm; constant (constant breadth between two \
+flat faces of a frame, or constant diameter between two rollers; no spring); conjugate (two plate cams in one piece with two rollers fixed to \
+one follower, no spring; the first cam, A, lies in front and lifts, the second one, B, brings it back); groove (disc with a closed groove in its \
+face); linear (a plate that slides instead of turning); barrel (cylinder with a groove that moves a roller along the axis or swings an arm); \
+end (pipe whose uneven end pushes a roller along the axis); cone and sphere (with a groove around them); index (cylindrical or globoidal cam \
+that turns a turret with body.stations rollers by one station in every turn). Groove, barrel, cone and sphere cams become conjugate, too, with \
+body.conjugate = true: with body.conjugate_form stepped they have a stepped groove in which two rollers on one stud touch opposite sides, with \
+ridge a ridge that two equal rollers hold between each other; 2) edit it. motion.segments describes one turn: every segment has an angle \
+by which the cam turns, the position `to` at its end (mm, or degrees for oscillating followers, sphere and index cams) and a law; the angles \
+add up to 360, the lowest position is 0, a segment that ends where the one before ended is a dwell, and the turn starts at the end position of \
+the last segment. Three kinds differ: constant: the angles add up to 180 and the motion goes from 0 to its highest position, the second half of \
+the turn follows from the first; linear: 360 stands for the way of the plate, the motion starts at 0 and may end at any height; index: the \
+motion starts at 0, never goes back and ends at 360 / body.stations degrees. Laws: cycloidal, modified_sine (heavy loads), modified_trapezoid (lowest peak acceleration), poly_345, poly_4567 are \
 smooth; harmonic and parabolic have jumps in the acceleration and suit low speeds; constant_velocity has smooth ends. Instead of segments the \
 position can be drawn over the cam angle: with motion.source = diagram, motion.diagram.points (angle from 0 to below 360, position) are connected by \
 lines: straight, curve (smooth through the points) or law (from rest to rest). Corners where different lines meet are rounded: lines \
 speed up and slow down over motion.diagram.rounding degrees, or the rounding of the point itself, with a continuous acceleration, while the motion \
-still passes exactly through all points and never beyond them; the example diagram shows it. Dimensions \
-that are 0 are chosen automatically, first of all body.base_diameter (barrel: body.outer_diameter), which becomes as small as the \
+still passes exactly through all points and never beyond them; the example diagram shows it, and motion.diagram works with every kind of cam and follower. Dimensions \
+that are 0 are chosen automatically, first of all body.base_diameter (barrel, end, cone, sphere, index: body.outer_diameter; linear: \
+body.travel), which becomes as small as the \
 pressure angle, curvature and bore allow. Bore round / keyway (DIN 6885) / square / hex, hubs on both sides (left = back = -Z, right = \
-front = +Z), bolt holes; 3) cam_calculate to check sizes, pressure angle, curvature, velocity, acceleration and warnings, cam_table for \
-single positions, cam_render to look at the result; 4) cam_generate to write STEP (exact solids), STL, DXF (2D outline) or CSV. All \
+front = +Z), bolt holes. load holds the materials, the mass, a constant force and the spring, from which contact forces, contact pressure and \
+torque follow; machining the cutter, feeds and depths for G-code; cam_import_motion reads a motion from a CSV file; 3) cam_calculate to check \
+sizes, pressure angle, curvature, velocity, acceleration, forces and warnings, cam_table for \
+single positions, cam_render to look at the result; 4) cam_generate to write STEP (exact solids), STL, DXF (2D outline or \
+unrolled groove), G-code or CSV, or a PDF, PNG or SVG page with charts of the motion and the forces, a dimensioned drawing and the calculated \
+values. All \
 lengths in mm, angles in degrees. The axis of the cam is Z and the follower stands above it at +Y at cam angle 0; the direction of \
-rotation is as seen from the front (+Z). Errors are returned as text explaining what to change. The user may also work in the window of \
+rotation is as seen from the front (+Z); a linear cam slides along X, to the left for ccw. Errors are returned as text explaining what to change. The user may also work in the window of \
 this program: cam_load_spec reads the parameter files saved there, cam_save_spec writes files that the window opens.";
 
 fn tools() -> Value {
@@ -441,7 +532,7 @@ fn tools() -> Value {
         {
             "name": "cam_calculate",
             "title": "計算凸輪尺寸",
-            "description": "Validate a cam spec and compute its dimensions (base circle, prime circle, groove, bore), stroke, largest pressure angle, smallest curvature radii, peak velocity, acceleration and jerk, volume and mass. Checks for undercut and for collisions of the roller with the rest of the cam. `warnings` lists problems to fix. Writes no files.",
+            "description": "Validate a cam spec and compute its dimensions (base circle, prime circle, groove, bore), stroke, largest pressure angle, smallest curvature radii, peak velocity, acceleration and jerk, contact force, contact pressure, torque and spring, volume and mass. Checks for undercut and for collisions of the roller with the rest of the cam. `warnings` lists problems to fix. Writes no files.",
             "inputSchema": schema_of::<CalcArgs>(),
             "annotations": read_only,
         },
@@ -461,10 +552,17 @@ fn tools() -> Value {
         },
         {
             "name": "cam_generate",
-            "title": "輸出 STEP、STL、DXF 或 CSV",
-            "description": "Build the cam and write STEP (exact B-rep solid), STL (mesh), DXF (2D outline made of tangent arcs) or CSV (motion and outline) to output_path, replacing an existing file. Returns the file path and the calculation report.",
+            "title": "輸出模型、輪廓、圖表或計算結果",
+            "description": "Build the cam and write STEP (exact B-rep solid), STL (mesh), DXF (2D outline made of tangent arcs, or the unrolled groove), G-code (3 axes, or a fourth one that turns the cam), CSV (motion and outline, or the calculated values) or a PDF, PNG or SVG page with charts, a dimensioned drawing and the calculated values to output_path, replacing an existing file. Returns the file path and the calculation report.",
             "inputSchema": schema_of::<GenArgs>(),
             "annotations": writes_file,
+        },
+        {
+            "name": "cam_import_motion",
+            "title": "匯入運動曲線",
+            "description": "Read the motion from a table: a CSV or text file with a column of cam angles in degrees (radians if its name contains rad) and one of positions in mm (degrees for oscillating followers), or with positions only in equal steps. Returns the spec with the curve as motion.diagram and how far it is from the table.",
+            "inputSchema": schema_of::<ImportArgs>(),
+            "annotations": read_only,
         },
         {
             "name": "cam_load_spec",
@@ -505,11 +603,18 @@ fn run_tool(name: &str, mut a: Value) -> Option<ToolResult> {
         "cam_calculate" => data(args(a).and_then(|a: CalcArgs| calculate(&a.spec))),
         "cam_table" => data(args(a).and_then(|a: TableArgs| positions(&a.spec, a.step))),
         "cam_generate" => data(
-            args(a).and_then(|a: GenArgs| generate(&a.spec, &agent_path(&a.output_path), a.format, a.follower, a.tolerance)),
+            args(a).and_then(|a: GenArgs| generate(&a.spec, &agent_path(&a.output_path), a.format, a.follower, a.show, a.tolerance)),
         ),
+        "cam_import_motion" => data(args(a).and_then(|a: ImportArgs| with_motion(a.spec, &agent_path(&a.path)))),
         "cam_load_spec" => data(args(a).and_then(|a: LoadArgs| Ok(json!(read_spec(&agent_path(&a.path))?)))),
         "cam_save_spec" => data(args(a).and_then(|a: SaveArgs| {
-            let path = agent_path(&a.output_path);
+            let mut path = agent_path(&a.output_path);
+            if Format::from_path(&path).is_some() {
+                return Err("參數檔的副檔名請用 .json；要輸出模型請用 cam_generate (parameter files end with .json, models are written by cam_generate)".into());
+            }
+            if path.extension().is_none() {
+                path.set_extension("json");
+            }
             Plan::new(&a.spec)?;
             write_spec(&a.spec, &path)?;
             Ok(json!({ "ok": true, "file": absolute(&path) }))
@@ -764,6 +869,30 @@ mod tests {
             assert_eq!(r["isError"], false, "{r}");
             assert!(std::fs::metadata(&path).unwrap().len() > 1000);
         }
+        // the calculated values, and pages with some charts
+        for (name, more) in [
+            ("values.csv", json!({ "format": "results" })),
+            ("page.pdf", json!({})),
+            ("page.png", json!({ "show": ["position", "pressure_angle"] })),
+            ("page.svg", json!({ "show": ["results"] })),
+        ] {
+            let path = dir.join(name);
+            let mut args = json!({ "spec": Example::Conjugate.spec(), "output_path": path });
+            args.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let r = call("cam_generate", args);
+            assert_eq!(r["isError"], false, "{r}");
+            assert!(std::fs::metadata(&path).unwrap().len() > 400, "{name}");
+        }
+        // names that promise something else
+        for (name, format) in [("cam.txt", None), ("other.stl", Some("step"))] {
+            let r = call("cam_generate", json!({ "spec": Example::Groove.spec(), "output_path": dir.join(name), "format": format }));
+            assert!(r["isError"] == true && !dir.join(name).exists(), "{r}");
+        }
+        for (tool, name) in [("cam_render", "picture.jpg"), ("cam_save_spec", "cam.step")] {
+            let r = call(tool, json!({ "spec": Example::Groove.spec(), "output_path": dir.join(name) }));
+            assert_eq!(r["isError"], tool == "cam_save_spec", "{r}");
+        }
+        assert!(dir.join("picture.jpg.png").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

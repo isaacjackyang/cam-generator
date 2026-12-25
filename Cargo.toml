@@ -3,18 +3,21 @@ name = "cam-gen"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.94"
-description = "Generator for plate, conjugate, groove and barrel cams with GUI, command line and MCP server; writes STEP, STL, DXF and CSV"
+description = "Generator for ten kinds of cams with GUI, command line and MCP server; writes STEP, STL, DXF, G-code, CSV and PDF"
 default-run = "cam-gen"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }
 eframe = "0.34"
+pdf-writer = "0.12"
 png = "0.18"
+resvg = { version = "0.45", default-features = false, features = ["text"] }
 rfd = "0.18"
 schemars = "1.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 spade = "2.15"
+svg2pdf = { version = "0.13", default-features = false, features = ["text"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.34", features = ["eframe", "wgpu", "snapshot"] }

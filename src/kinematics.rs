@@ -17,9 +17,26 @@ pub enum Guide {
     Arm { pivot: V3, length: f64, start: f64, sense: f64 },
     /// A flat face parallel to X, at the height `y0` in the lowest position.
     Face { y0: f64 },
+    /// A flat face that turns around the pivot, `offset` away from it on the side of the cam. In the lowest position it is parallel to X
+    /// and touches the cam above its axis. `sense`: +1 if the pivot is on the left, so that it lifts counter-clockwise.
+    Tilt { pivot: V3, offset: f64, sense: f64 },
+}
+
+/// A cam that slides along X instead of turning.
+#[derive(Clone, Copy, Debug)]
+pub struct Slide {
+    /// Way of the cam [mm] while the motion goes on by one radian.
+    pub per: f64,
+    /// Distance from the way of the follower to the edge of the cam, and what the plate is longer than the motion at each end.
+    pub half: f64,
+    pub margin: f64,
 }
 
 impl Guide {
+    pub fn is_flat(&self) -> bool {
+        matches!(self, Guide::Face { .. } | Guide::Tilt { .. })
+    }
+
     /// Arm whose roller stands right above the axis, at the distance `prime`, in its lowest position.
     pub fn arm(prime: f64, length: f64, distance: f64, side: HandSide) -> Option<Guide> {
         let cos = (distance * distance + prime * prime - length * length) / (2.0 * distance * prime);
@@ -46,7 +63,7 @@ impl Guide {
                 let d = if spacing > 0.0 { spacing } else { 2.0 * lowest + lift };
                 (Guide::Arm { pivot, length, start: start - sense * d, sense }, d)
             }
-            Guide::Face { .. } => unreachable!("flat faces have no second roller"),
+            Guide::Face { .. } | Guide::Tilt { .. } => unreachable!("flat faces have no second roller"),
         }
     }
 }
@@ -59,6 +76,7 @@ pub struct Drive {
     pub turn: f64,
     /// Whether the cam pushes the follower back instead of lifting it: the second roller of a conjugate cam.
     pub back: bool,
+    pub slide: Option<Slide>,
 }
 
 /// The follower at one angle of the cam.
@@ -88,7 +106,7 @@ fn left_of(v: V3) -> V3 {
 
 impl Drive {
     pub fn new(guide: Guide, turn: f64) -> Drive {
-        Drive { guide, turn, back: false }
+        Drive { guide, turn, back: false, slide: None }
     }
 
     pub fn state(&self, [s, v, a, _]: Jet) -> State {
@@ -99,6 +117,21 @@ impl Drive {
                 let h = y0 + s;
                 return State { p: v2(o * v, h), normal: V3::Y, rises: V3::Y, curvature: 1.0 / (h + a) };
             }
+            Guide::Tilt { pivot, offset, sense } => {
+                let (sin, cos) = (sense * s).sin_cos();
+                // along the face away from the pivot, and away from the cam
+                let (along, normal) = (v2(cos, sin) * sense, v2(-sin, cos));
+                // how fast the face turns, seen from the cam
+                let d = 1.0 - o * sense * v;
+                let (foot, height) = (along.dot(pivot), normal.dot(pivot));
+                if d < 0.05 {
+                    // the face turns nearly as fast as the cam: nothing can touch it
+                    return State { p: v2(0.0, height - offset), normal, rises: normal, curvature: -1.0 };
+                }
+                let arm = along * (-foot / d) - normal * offset;
+                let radius = height - offset - (a * foot / (d * d) + v * v * height / d) / d;
+                return State { p: pivot + arm, normal, rises: (left_of(arm) * sense).normalized(), curvature: 1.0 / radius };
+            }
             Guide::Line { x, y0 } => (v2(x, y0 + s), V3::Y * v, V3::Y * a, V3::Y),
             Guide::Arm { pivot, length, start, sense } => {
                 let (sin, cos) = (start + sense * s).sin_cos();
@@ -108,22 +141,32 @@ impl Drive {
             }
         };
         // the same seen from the cam
-        let t = dp - left_of(p) * o;
-        let tt = ddp - left_of(dp) * (2.0 * o) - p;
+        let (t, tt) = match self.slide {
+            Some(c) => (dp + V3::X * (o * c.per), ddp),
+            None => (dp - left_of(p) * o, ddp - left_of(dp) * (2.0 * o) - p),
+        };
         let speed = t.norm();
         let normal = left_of(t) * (o / speed);
         State { p, normal, rises: if self.back { -rises } else { rises }, curvature: -o * (t.x * tt.y - t.y * tt.x) / speed.powi(3) }
     }
 
-    /// A point or direction of the machine in the frame of the cam, which has turned by `angle`.
-    pub fn to_cam(&self, p: V3, angle: f64) -> V3 {
+    /// A direction of the machine, or a point if the cam turns, in the frame of the cam, which has turned by `angle`.
+    fn to_cam(self, p: V3, angle: f64) -> V3 {
         p.rot_z(-self.turn * angle)
+    }
+
+    /// A point of the machine in the frame of the cam.
+    pub fn place(&self, p: V3, angle: f64) -> V3 {
+        match self.slide {
+            Some(c) => p + V3::X * (self.turn * c.per * angle),
+            None => self.to_cam(p, angle),
+        }
     }
 
     /// Point of the cam at the distance `away` from the middle of the roller, positive towards the outside.
     pub fn on_cam(&self, piece: &Piece, angle: f64, away: f64) -> V3 {
         let s = self.state(piece.jet(angle));
-        self.to_cam(s.p + s.normal * away, angle)
+        self.place(s.p + s.normal * away, angle)
     }
 }
 
@@ -137,13 +180,17 @@ mod tests {
     #[test]
     fn normals_and_curvatures() {
         let arm = |side| Guide::arm(40.0, 80.0, 88.0, side).unwrap();
-        for guide in [Guide::Line { x: 6.0, y0: 40.0 }, arm(HandSide::Left), arm(HandSide::Right), Guide::Face { y0: 60.0 }] {
-            for turn in [1.0, -1.0] {
+        let tilt = |sense: f64, offset: f64| Guide::Tilt { pivot: v2(-80.0 * sense, 40.0 + offset), offset, sense };
+        for guide in [Guide::Line { x: 6.0, y0: 40.0 }, arm(HandSide::Left), arm(HandSide::Right), Guide::Face { y0: 60.0 }, tilt(1.0, 0.0), tilt(-1.0, 7.0), tilt(1.0, -5.0)] {
+            for (turn, slide) in [(1.0, None), (-1.0, None), (1.0, Some(Slide { per: 60.0, half: 0.0, margin: 0.0 })), (-1.0, Some(Slide { per: 40.0, half: 0.0, margin: 0.0 }))] {
+                if slide.is_some() && !matches!(guide, Guide::Line { .. }) {
+                    continue;
+                }
                 let mut m = Example::PlateRoller.spec().motion;
                 m.direction = Turn::Ccw;
-                let unit = if matches!(guide, Guide::Arm { .. }) { 1f64.to_radians() } else { 1.0 };
+                let unit = if matches!(guide, Guide::Arm { .. } | Guide::Tilt { .. }) { 1f64.to_radians() } else { 1.0 };
                 let course = Course::new(&m, unit).unwrap();
-                let drive = Drive::new(guide, turn);
+                let drive = Drive { slide, ..Drive::new(guide, turn) };
                 for piece in &course.pieces {
                     for i in 1..30 {
                         let (at, h) = (piece.at(i as f64 / 30.0), 1e-4);
@@ -151,7 +198,8 @@ mod tests {
                         let state = drive.state(piece.jet(at));
                         let normal = drive.to_cam(state.normal, at);
                         let t = (c - a) / (2.0 * h);
-                        assert!(normal.dot(t.normalized()).abs() < 1e-6 && normal.dot(b) > 0.0, "{guide:?}");
+                        let normal = if slide.is_some() { state.normal } else { normal };
+                        assert!(normal.dot(t.normalized()).abs() < 1e-6 && normal.dot(b) > 0.0 || slide.is_some() && normal.y > 0.0, "{guide:?}");
                         let tt = (c - b * 2.0 + a) / (h * h);
                         let k = -turn * (t.x * tt.y - t.y * tt.x) / t.norm().powi(3);
                         assert!((k - state.curvature).abs() < 2e-5, "{guide:?} {k} {}", state.curvature);

@@ -3,7 +3,9 @@
 use crate::bspline::BSpline;
 use crate::geom::*;
 use crate::kinematics::Guide;
-use crate::params::Tip;
+use crate::params::{CamKind, Tip};
+use crate::barrel::Track;
+use crate::spatial::Body;
 use crate::plan::{BoreShapeOf, Form, Plan};
 use crate::solids::{Path, Seg, FIT};
 use std::f64::consts::{PI, TAU};
@@ -13,7 +15,7 @@ use std::fmt::Write;
 const DXF_TOLERANCE: f64 = 5e-4;
 
 /// Corner of a polyline and the bulge of the arc after it: the tangent of a quarter of its angle.
-type Corner = (V3, f64);
+pub(crate) type Corner = (V3, f64);
 
 /// Two arcs from `a` to `b` that begin and end in the directions `ta` and `tb` and have a common tangent where they meet.
 fn biarc(a: V3, ta: V3, b: V3, tb: V3) -> [Corner; 2] {
@@ -59,7 +61,7 @@ fn arcs(curve: &BSpline, slope: &BSpline, from: f64, to: f64, depth: u32, out: &
 }
 
 /// Lines and arcs along a path, without its end.
-fn corners(segs: &[Seg]) -> Vec<Corner> {
+pub(crate) fn corners(segs: &[Seg]) -> Vec<Corner> {
     let mut out = Vec::new();
     for s in segs {
         match s {
@@ -189,6 +191,16 @@ pub fn dxf(plan: &Plan) -> String {
             if groove.is_some() || ridge.is_some() {
                 d.circle("PROFILE", V3::ZERO, plan.reach());
             }
+            if drive.slide.is_some() {
+                if plan.dims.roller > 0.0 {
+                    let line: Vec<Corner> = plan.way(drive, 0.0).into_iter().map(|p| (p, 0.0)).collect();
+                    d.polyline("PITCH_CURVE", &line, false);
+                }
+                plan.bolts.iter().flat_map(|b| b.centers().map(move |c| (b, c))).for_each(|(b, c)| d.circle("HOLES", c, b.hole));
+                d.pair(0, "ENDSEC");
+                d.pair(0, "EOF");
+                return d.0;
+            }
             if plan.dims.roller > 0.0 {
                 d.path("PITCH_CURVE", &plan.outline(drive, 0.0));
             }
@@ -221,42 +233,94 @@ pub fn dxf(plan: &Plan) -> String {
             }
         }
         Form::Barrel(t) => {
-            // seen from outside, with the angle around the cam to the right
-            let start = if t.turn > 0.0 { TAU * t.outer } else { 0.0 };
-            let x = |angle: f64| start - t.turn * t.outer * angle;
-            let mut lines = vec![("PITCH_CURVE", 0.0, None)];
-            match t.rib {
-                Some(r) => {
-                    lines.extend([("PROFILE", t.outer, Some((0, r.half))), ("PROFILE", t.outer, Some((1, t.half))), ("PITCH_CURVE_B", -r.spacing, None)]);
-                }
-                None => lines.extend([("PROFILE", t.outer, Some((0, t.half))), ("PROFILE", t.outer, Some((1, t.half + t.step.map_or(0.0, |s| s.relief))))]),
-            }
-            // the lower part of the groove, at its upper edge
-            lines.extend(t.step.iter().flat_map(|s| [("PROFILE_B", t.ledge(), Some((0, s.half + s.relief))), ("PROFILE_B", t.ledge(), Some((1, s.half)))]));
-            // a side of the groove or ridge at the radius `r`, or the way of a roller that is `r` above the first one
-            for (layer, r, side) in lines {
-                let segs = t.course.pieces.iter().map(|p| {
-                    let at = |u: f64| {
-                        let a = p.at(u);
-                        let Some((side, half)) = side else { return v2(x(a), t.z0 + r + p.jet(a)[0]) };
-                        let q = t.unrolled(p, a, r, side, half);
-                        v2(x(q.x / t.outer), q.y)
-                    };
-                    if p.dwell { Seg::Line { a: at(0.0), b: at(1.0) } } else { Seg::Curve(BSpline::fit_smooth(at, FIT)) }
-                });
-                let segs: Vec<Seg> = segs.collect();
-                let mut line = corners(&segs);
-                line.push((segs[segs.len() - 1].end(), 0.0));
-                d.polyline(layer, &line, false);
-            }
-            let width = TAU * t.outer;
-            let frame = [v2(0.0, 0.0), v2(width, 0.0), v2(width, t.length), v2(0.0, t.length)];
-            d.polyline("PROFILE", &frame.map(|p| (p, 0.0)), true);
+            unrolled(&mut d, t);
         }
     }
     d.pair(0, "ENDSEC");
     d.pair(0, "EOF");
     d.0
+}
+
+/// The side of a cam with a groove or ridge around it, seen from outside, with the angle around the cam to the right.
+fn unrolled(d: &mut Dxf, t: &Track) {
+    let (round, tall) = (TAU * t.reference(), t.tall());
+    // a cone becomes a part of a ring around its tip
+    let cone = if let Body::Cone { angle } = t.body { Some((t.reference() / angle.sin(), angle.sin())) } else { None };
+    // of a point of the chart, whose X follows the cam angle
+    let sheet = |q: V3| {
+        let x = if t.turn > 0.0 { round - q.x } else { q.x };
+        match cone {
+            Some((far, sin)) => V3::Y * -far + V3::X.rot_z(0.5 * PI - (x - 0.5 * round) / t.reference() * sin) * (far - q.y),
+            None => v2(x, q.y),
+        }
+    };
+    let mut frame = Vec::new();
+    for (y, back) in [(0.0, false), (tall, true)] {
+        let count = if cone.is_some() { 180 } else { 1 };
+        frame.extend((0..=count).map(|i| if back { count - i } else { i }).map(|i| (sheet(v2(round * i as f64 / count as f64, y)), 0.0)));
+    }
+    if t.index.is_some() {
+        // the ridge winds around the cam: what reaches over one edge goes on at the other
+        let (rib, whole) = (t.rib.expect("a ridge between two rollers"), v2(round, 0.0));
+        type Line<'a> = &'a dyn Fn([f64; 4], f64) -> V3;
+        let sides: [(&str, Line); 3] = [
+            ("PROFILE", &|jet, a| t.chart(t.side_at(jet, a, t.outer, 0, rib.half), a)),
+            ("PROFILE", &|jet, a| t.chart(t.side_at(jet, a, t.outer, 1, t.half), a)),
+            ("PITCH_CURVE", &|jet, a| t.center(jet[0], a, 0.0)),
+        ];
+        for (layer, at) in sides {
+            let mut line: Vec<(V3, f64)> = Vec::new();
+            for turn in t.turns() {
+                let start = TAU * turn as f64;
+                for (_, a) in t.course.samples(0.5f64.to_radians()) {
+                    let q = at(t.jet(a + start), a + start) - whole * turn as f64;
+                    if (0.0..=tall).contains(&q.y) {
+                        line.push((sheet(q), 0.0));
+                    } else if line.len() > 1 {
+                        d.polyline(layer, &std::mem::take(&mut line), false);
+                    } else {
+                        line.clear();
+                    }
+                }
+                if line.len() > 1 {
+                    d.polyline(layer, &line, false);
+                }
+                line.clear();
+            }
+        }
+        return d.polyline("PROFILE", &frame, true);
+    }
+    // a side of the groove or ridge at a level, or the way of a roller that is `below` the first one
+    enum Of {
+        Side(f64, usize, f64),
+        Middle(f64),
+    }
+    let relief = t.step.map_or(0.0, |s| s.relief);
+    let mut lines = vec![("PITCH_CURVE", Of::Middle(0.0))];
+    match t.rib {
+        Some(r) => lines.extend([("PROFILE", Of::Side(t.outer, 0, r.half)), ("PROFILE", Of::Side(t.outer, 1, t.half)), ("PITCH_CURVE_B", Of::Middle(r.spacing))]),
+        None if t.foot.is_some() => lines.push(("PROFILE", Of::Side(t.outer, 0, t.half))),
+        None => lines.extend([("PROFILE", Of::Side(t.outer, 0, t.half)), ("PROFILE", Of::Side(t.outer, 1, t.half + relief))]),
+    }
+    // the lower part of the groove, at its upper edge
+    lines.extend(t.step.iter().flat_map(|s| [("PROFILE_B", Of::Side(t.ledge(), 0, s.half + relief)), ("PROFILE_B", Of::Side(t.ledge(), 1, s.half))]));
+    for (layer, of) in lines {
+        let segs = t.course.pieces.iter().map(|p| {
+            let at = |u: f64| {
+                let a = p.at(u);
+                sheet(match of {
+                    Of::Side(level, side, w) => t.unrolled(p, a, level, side, w),
+                    Of::Middle(below) => t.center(p.jet(a)[0], a, below),
+                })
+            };
+            if p.dwell && cone.is_none() { Seg::Line { a: at(0.0), b: at(1.0) } } else { Seg::Curve(BSpline::fit_smooth(at, FIT)) }
+        });
+        let segs: Vec<Seg> = segs.collect();
+        let mut line = corners(&segs);
+        line.push((segs[segs.len() - 1].end(), 0.0));
+        d.polyline(layer, &line, false);
+    }
+    d.polyline("PROFILE", &frame, true);
 }
 
 /// Table of the motion and the outline, one line for every `step` degrees of the cam.
@@ -265,8 +329,10 @@ pub fn csv(plan: &Plan, step: f64) -> String {
     let (unit, k) = if arm { ("deg", 180.0 / PI) } else { ("mm", 1.0) };
     let omega = plan.spec.motion.rpm * TAU / 60.0;
     let barrel = matches!(plan.form, Form::Barrel(_));
-    let ridge = plan.spec.ridged();
-    let [middle, touch] = if barrel && ridge {
+    let ridge = plan.spec.ridged() || plan.spec.cam == CamKind::Index;
+    let [middle, touch] = if plan.spec.cam == CamKind::End {
+        ["roller_center", "end_edge"]
+    } else if barrel && ridge {
         ["roller_center", "ridge_upper_edge"]
     } else if barrel {
         ["groove_center", "groove_lower_edge"]
@@ -279,8 +345,8 @@ pub fn csv(plan: &Plan, step: f64) -> String {
     let _ = write!(
         out,
         "cam_angle_deg,position_{unit},velocity_{unit}/s,acceleration_{unit}/s2,jerk_{unit}/s3,pressure_angle_deg,curvature_radius_mm,\
-         {middle}_x_mm,{middle}_y_mm,{touch}_x_mm,{touch}_y_mm{}\r\n",
-        if barrel && ridge {
+         {middle}_x_mm,{middle}_y_mm,{touch}_x_mm,{touch}_y_mm{},contact_force_N,contact_stress_MPa,{}\r\n",
+        if barrel && ridge && second {
             ",pressure_angle_b_deg,curvature_radius_b_mm,roller_center_b_x_mm,roller_center_b_y_mm,ridge_lower_edge_x_mm,ridge_lower_edge_y_mm"
         } else if barrel && second {
             ",pressure_angle_b_deg,curvature_radius_b_mm,groove_center_b_x_mm,groove_center_b_y_mm,groove_upper_edge_b_x_mm,groove_upper_edge_b_y_mm"
@@ -288,7 +354,8 @@ pub fn csv(plan: &Plan, step: f64) -> String {
             ",pressure_angle_b_deg,curvature_radius_b_mm,pitch_curve_b_x_mm,pitch_curve_b_y_mm,profile_b_x_mm,profile_b_y_mm"
         } else {
             ""
-        }
+        },
+        if plan.dims.travel > 0.0 { "push_force_N" } else { "torque_Nm" }
     );
     let n = (360.0 / step).round() as usize;
     for i in 0..=n {
@@ -311,6 +378,8 @@ pub fn csv(plan: &Plan, step: f64) -> String {
                 let _ = write!(out, ",{}", fixed(v, 6));
             }
         }
+        let f = plan.force_at(s.angle);
+        let _ = write!(out, ",{},{},{}", fixed(f.normal, 4), f.stress.map_or(String::new(), |v| fixed(v, 3)), fixed(f.torque, 6));
         out.push_str("\r\n");
     }
     out
@@ -319,7 +388,7 @@ pub fn csv(plan: &Plan, step: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::params::{BoreShape, CamKind, Example};
+    use crate::params::{BoreShape, Example};
 
     /// Points and bulges of all polylines in a layer, and whether they are closed.
     fn polylines(text: &str, layer: &str) -> Vec<(Vec<Corner>, bool)> {
@@ -391,7 +460,7 @@ mod tests {
             let text = csv(&Plan::new(&e.spec()).unwrap(), 1.0);
             let lines: Vec<&str> = text.trim_start_matches('\u{feff}').lines().collect();
             assert_eq!(lines.len(), 362);
-            let columns = if e.spec().cam == CamKind::Conjugate || e.spec().body.conjugate { 17 } else { 11 };
+            let columns = if e.spec().cam == CamKind::Conjugate || e.spec().body.conjugate { 20 } else { 14 };
             assert!(lines.iter().all(|l| l.split(',').count() == columns));
         }
     }

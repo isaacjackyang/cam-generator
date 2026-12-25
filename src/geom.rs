@@ -67,6 +67,9 @@ impl V3 {
         v3(c * self.x - s * self.y, s * self.x + c * self.y, self.z)
     }
     #[inline]
+    pub fn with_y(self, y: f64) -> V3 {
+        V3 { y, ..self }
+    }
     pub fn with_z(self, z: f64) -> V3 {
         v3(self.x, self.y, z)
     }
@@ -147,14 +150,31 @@ impl Placement {
         Placement { x, y, z, rot, axis: V3::Z }
     }
 
+    /// The part's Z points along `axis` and its X along `xdir`, which is at a right angle to it.
+    pub fn facing(origin: V3, axis: V3, xdir: V3) -> Placement {
+        let mut p = Placement { x: origin.x, y: origin.y, z: origin.z, rot: 0.0, axis };
+        let [x, y, _] = p.frame();
+        p.rot = xdir.dot(y).atan2(xdir.dot(x));
+        p
+    }
+
+    /// The same directions around another origin.
+    pub fn at(self, origin: V3) -> Placement {
+        Placement { x: origin.x, y: origin.y, z: origin.z, ..self }
+    }
+
     pub fn is_upright(&self) -> bool {
         self.axis == V3::Z
     }
 
     /// Where the part's own X, Y and Z axes point.
-    fn frame(&self) -> [V3; 3] {
+    pub(crate) fn frame(&self) -> [V3; 3] {
         let (s, c) = self.rot.sin_cos();
         let n = self.axis;
+        if n.z < -1.0 + 1e-12 {
+            // half a turn around X
+            return [v2(c, -s), v2(-s, -c), n];
+        }
         // Rodrigues' formula for the rotation from Z to n
         let k = 1.0 / (1.0 + n.z);
         let tilt = |x: f64, y: f64| {
@@ -214,6 +234,17 @@ pub fn plain(v: f64, decimals: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_can_face_anywhere() {
+        let origin = v3(1.0, 2.0, 3.0);
+        for (axis, xdir) in [(V3::Y, V3::Z), (-V3::Y, V3::X), (-V3::Z, V3::Y), (V3::X, v3(0.0, 0.6, 0.8)), (v3(0.0, 0.6, -0.8), V3::X), (V3::Z, -V3::X)] {
+            let p = Placement::facing(origin, axis, xdir);
+            for (own, there) in [(V3::Z, axis), (V3::X, xdir), (V3::Y, axis.cross(xdir))] {
+                assert!(p.apply_dir(own).dist(there) < 1e-12 && p.apply(own).dist(origin + there) < 1e-12, "{axis:?} {xdir:?}");
+            }
+        }
+    }
 
     #[test]
     fn numbers_as_people_write_them() {

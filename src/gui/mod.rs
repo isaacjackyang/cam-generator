@@ -4,18 +4,20 @@
 mod charts;
 mod diagram;
 mod editor;
+pub(crate) mod page;
 mod sheet;
 mod view3d;
 mod window;
 
 use crate::agent;
-use crate::model::{Format, Model};
+use crate::model::{Content, Format, Model, Output};
 use crate::params::*;
-use crate::plan::{Form, Plan};
+use crate::plan::{unless_stopped, Form, Plan};
 use crate::render::{encode_png, Scene, View};
 use eframe::egui::{self, vec2, Align2, Color32, FontData, FontFamily, FontId, RichText, Stroke};
 use sheet::{Art, Sheet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 use view3d::View3D;
@@ -33,6 +35,8 @@ pub struct Options {
 
 /// What a job in the background has finished, and how many seconds it took.
 enum Done {
+    /// The dimensions for a version of the parameters.
+    Plan { version: u64, result: Result<Arc<Plan>, String> },
     /// The model of a version of the parameters, with its picture.
     Model { version: u64, result: Result<(Arc<Model>, Scene), String>, seconds: f64 },
     File { result: Result<PathBuf, String>, seconds: f64 },
@@ -54,6 +58,17 @@ fn timed<T>(f: impl FnOnce() -> Result<T, String>) -> (Result<T, String>, f64) {
     (result.unwrap_or_else(|_| Err("內部錯誤 (internal error)".into())), t0.elapsed().as_secs_f64())
 }
 
+/// How long the window waits for dimensions. Almost all of them are ready by then, so that nothing flickers; the others follow.
+const PATIENCE: Duration = Duration::from_millis(40);
+
+/// What waits for an answer, because it throws away parameters that have not been saved.
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Close,
+    Open,
+    Reset,
+}
+
 /// Seconds that a turn takes in the animation.
 const TURN_SECONDS: f64 = 6.0;
 
@@ -67,7 +82,23 @@ pub struct App {
     spec: CamSpec,
     /// Last edited parameters of every kind, so switching between them keeps the settings.
     stash: Vec<Option<CamSpec>>,
+    /// Last motion of the kinds that turn, of those with half a turn, and of indexing cams.
+    motions: [Option<Motion>; 3],
+    /// The last cam with a shaft, and the last one with holes for bolts.
+    shaft: Option<CamSpec>,
+    bolts: Option<Bolts>,
+    /// Kinds whose parameters the user has changed since they were saved or opened.
+    edited: Vec<bool>,
+    /// The parameters have been replaced as a whole in this frame.
+    replaced: bool,
+    /// Question about them that is on screen.
+    asked: Option<Step>,
+    /// The user wants to close the window without saving them.
+    careless: bool,
+    /// Dimensions of the current parameters; while they are calculated, those from before.
     plan: Result<Arc<Plan>, String>,
+    /// Stops the calculation of the dimensions in the background.
+    planning: Option<Arc<AtomicBool>>,
     /// Drawing of the current cam, or of the last valid one.
     sheet: Option<Sheet>,
     version: u64,
@@ -89,11 +120,13 @@ pub struct App {
     /// What the camera looks at. Other cams and followers have another size and place.
     looked_at: Option<(CamKind, bool)>,
     art: Vec<Art>,
+    /// Which charts are shown.
+    show_forces: bool,
     /// Angle by which the cam has turned [deg].
     angle: f64,
     playing: bool,
-    fmt: Format,
-    with_follower: bool,
+    /// What the next file contains.
+    out: Output,
     tol_auto: bool,
     tol: f64,
     /// Editor for drawn motions.
@@ -143,8 +176,14 @@ fn start(kind: CamKind) -> CamSpec {
     match kind {
         CamKind::Plate => Example::PlateRoller,
         CamKind::Conjugate => Example::Conjugate,
+        CamKind::Constant => Example::ConstantBreadth,
+        CamKind::Linear => Example::Linear,
         CamKind::Groove => Example::Groove,
         CamKind::Barrel => Example::Barrel,
+        CamKind::End => Example::End,
+        CamKind::Cone => Example::Cone,
+        CamKind::Sphere => Example::Sphere,
+        CamKind::Index => Example::IndexCylindrical,
     }
     .spec()
 }
@@ -154,13 +193,8 @@ fn index(kind: CamKind) -> usize {
 }
 
 /// Name for new files.
-fn file_name(kind: CamKind) -> &'static str {
-    match kind {
-        CamKind::Plate => "plate_cam",
-        CamKind::Conjugate => "conjugate_cam",
-        CamKind::Groove => "groove_cam",
-        CamKind::Barrel => "barrel_cam",
-    }
+fn file_name(kind: CamKind) -> String {
+    format!("{}_cam", kind.name())
 }
 
 impl App {
@@ -177,7 +211,15 @@ impl App {
             ctx: egui::Context::default(),
             spec: CamSpec::default(),
             stash: vec![None; CamKind::ALL.len()],
+            motions: Default::default(),
+            shaft: None,
+            bolts: None,
+            edited: vec![false; CamKind::ALL.len()],
+            replaced: false,
+            asked: None,
+            careless: false,
             plan: Err(String::new()),
+            planning: None,
             sheet: None,
             version: 0,
             requested: 0,
@@ -194,10 +236,10 @@ impl App {
             view: View3D::default(),
             looked_at: None,
             art: CamKind::ALL.map(|k| Art::new(&start(k))).into(),
+            show_forces: false,
             angle: 0.0,
             playing: false,
-            fmt: Format::Step,
-            with_follower: false,
+            out: Output::new(Format::Step),
             tol_auto: true,
             tol: 0.02,
             draw: diagram::Editor::default(),
@@ -229,6 +271,7 @@ impl App {
     pub fn set_spec(&mut self, spec: CamSpec) {
         self.draw.forget();
         self.spec = spec;
+        self.replaced = true;
         self.on_change();
     }
 
@@ -239,12 +282,12 @@ impl App {
 
     /// True when nothing is left to do: the model (or the error) for the current parameters is on screen and all files are written.
     pub fn settled(&self) -> bool {
-        !self.building && !self.exporting && self.requested == self.version
+        self.planning.is_none() && !self.building && !self.exporting && self.requested == self.version
     }
 
     /// Error message for the current parameters, if any.
     pub fn error(&self) -> Option<&str> {
-        self.plan.as_ref().err().or(self.build_err.as_ref()).map(String::as_str)
+        self.plan.as_ref().err().filter(|_| self.planning.is_none()).or(self.build_err.as_ref()).map(String::as_str)
     }
 
     fn tolerance(&self) -> Option<f64> {
@@ -254,11 +297,27 @@ impl App {
     fn on_change(&mut self) {
         self.version += 1;
         self.build_err = None;
-        self.plan = Plan::new(&self.spec).map(Arc::new);
-        if let Ok(plan) = &self.plan {
-            self.sheet = Some(Sheet::new(plan.clone()));
-        }
         self.changed_at = Some(Instant::now());
+        match &self.planning {
+            // the next calculation starts when this one has given up
+            Some(stop) => stop.store(true, Ordering::Relaxed),
+            None => {
+                self.start_plan();
+                let until = Instant::now() + PATIENCE;
+                while self.planning.is_some()
+                    && let Ok(done) = self.rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+                {
+                    self.take(done);
+                }
+            }
+        }
+    }
+
+    /// Calculates the dimensions for the current parameters in the background.
+    fn start_plan(&mut self) {
+        let (version, spec, stop) = (self.version, self.spec.clone(), Arc::new(AtomicBool::new(false)));
+        self.planning = Some(stop.clone());
+        spawn(&self.ctx, &self.tx, move || Done::Plan { version, result: timed(|| unless_stopped(&stop, || Plan::new(&spec)).map(Arc::new)).0 });
     }
 
     fn model_current(&self) -> Option<&Arc<Model>> {
@@ -267,21 +326,35 @@ impl App {
 
     fn poll(&mut self) {
         while let Ok(done) = self.rx.try_recv() {
-            match done {
-                Done::Model { version, result, seconds } => {
-                    self.building = false;
-                    if version == self.version {
-                        self.show(result, seconds);
-                    }
+            self.take(done);
+        }
+    }
+
+    fn take(&mut self, done: Done) {
+        match done {
+            Done::Plan { version, result } => {
+                self.planning = None;
+                if version != self.version {
+                    return self.start_plan();
                 }
-                Done::File { result, seconds } => {
-                    self.exporting = false;
-                    match result {
-                        Ok(file) => self.set_status(format!("已匯出 {} ({seconds:.1} s)", file.display()), false),
-                        Err(e) => {
-                            self.leaving = false;
-                            self.set_status(format!("匯出失敗: {e}"), true);
-                        }
+                self.plan = result;
+                if let Ok(plan) = &self.plan {
+                    self.sheet = Some(Sheet::new(plan.clone()));
+                }
+            }
+            Done::Model { version, result, seconds } => {
+                self.building = false;
+                if version == self.version {
+                    self.show(result, seconds);
+                }
+            }
+            Done::File { result, seconds } => {
+                self.exporting = false;
+                match result {
+                    Ok(file) => self.set_status(format!("已匯出 {} ({seconds:.1} s)", file.display()), false),
+                    Err(e) => {
+                        self.leaving = false;
+                        self.set_status(format!("匯出失敗: {e}"), true);
                     }
                 }
             }
@@ -304,7 +377,7 @@ impl App {
     }
 
     fn schedule(&mut self) {
-        if self.building || self.requested == self.version {
+        if self.building || self.planning.is_some() || self.requested == self.version {
             return;
         }
         if self.plan.is_err() {
@@ -337,7 +410,7 @@ impl App {
         });
     }
 
-    /// The motion, the bore, the hubs and the roller stay the same.
+    /// The motion, the bore, the hubs and the roller stay the same as far as they are possible.
     fn switch_kind(&mut self, kind: CamKind) {
         let from = self.spec.cam;
         if from == kind {
@@ -345,16 +418,44 @@ impl App {
         }
         let mut new = self.stash[index(kind)].take().unwrap_or_else(|| start(kind));
         let old = self.spec.clone();
-        new.motion = old.motion.clone();
-        if new.oscillating() != old.oscillating() {
+        // motions over half a turn and those of a turret mean something else
+        let group = |k: CamKind| match k {
+            CamKind::Constant => 1,
+            CamKind::Index => 2,
+            _ => 0,
+        };
+        self.motions[group(from)] = Some(old.motion.clone());
+        if let Some(motion) = &self.motions[group(kind)] {
+            new.motion = motion.clone();
+        }
+        let m = &mut new.motion;
+        (m.source, m.direction, m.rpm, m.max_pressure_angle) = (old.motion.source, old.motion.direction, old.motion.rpm, old.motion.max_pressure_angle);
+        if m.source == MotionSource::Diagram && m.diagram.points.is_empty() {
+            m.diagram = diagram::from_segments(&m.segments, kind.cycle());
+        }
+        if kind.cycle() == Cycle::Turn && m.segments.iter().all(|s| s.to > 1e-9) {
+            // that of a cam that slides need not come back
+            m.segments.last_mut().expect("there are segments").to = 0.0;
+        }
+        if new.oscillating() != old.oscillating() || group(from) != group(kind) {
             // the wanted pressure angle belongs to the movement
             new.motion.max_pressure_angle = 0.0;
         }
-        (new.bore, new.hub_left, new.hub_right) = (old.bore.clone(), old.hub_left.clone(), old.hub_right.clone());
-        new.follower.roller_diameter = old.follower.roller_diameter;
-        if kind != CamKind::Barrel {
-            new.bolts = old.bolts.clone();
+        if from != CamKind::Linear {
+            self.shaft = Some(old.clone());
         }
+        let bolted = |k: CamKind| k != CamKind::Linear && (!k.is_spatial() || k == CamKind::End);
+        if bolted(from) {
+            self.bolts = Some(old.bolts.clone());
+        }
+        if let Some(s) = self.shaft.as_ref().filter(|_| kind != CamKind::Linear) {
+            (new.bore, new.hub_left, new.hub_right) = (s.bore.clone(), s.hub_left.clone(), s.hub_right.clone());
+        }
+        if let Some(b) = self.bolts.as_ref().filter(|_| bolted(kind)) {
+            new.bolts = b.clone();
+        }
+        new.follower.roller_diameter = old.follower.roller_diameter;
+        new.load = old.load.clone();
         self.stash[index(from)] = Some(old);
         self.spec = new;
     }
@@ -366,12 +467,99 @@ impl App {
 
     // ---------------------------------------------------------------- files
 
+    /// Kinds with parameters that would be lost.
+    fn unsaved(&self) -> Vec<&'static str> {
+        CamKind::ALL.iter().zip(&self.edited).filter(|(_, e)| **e).map(|(k, _)| k.label_zh()).collect()
+    }
+
+    /// Opens a file or resets the parameters, or asks first if the current ones have not been saved.
+    fn replace(&mut self, step: Step) {
+        if self.edited[index(self.spec.cam)] { self.asked = Some(step) } else { self.go_on(step) }
+    }
+
+    /// What the user has decided to do.
+    fn go_on(&mut self, step: Step) {
+        self.asked = None;
+        match step {
+            Step::Open => self.load_spec(),
+            Step::Reset => {
+                let kind = self.spec.cam;
+                self.set_spec(start(kind));
+                self.edited[index(kind)] = false;
+                self.set_status(format!("{}已恢復為預設範例", kind.label_zh()), false);
+            }
+            Step::Close => {
+                self.careless = true;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// Asks whether parameters are to be saved.
+    fn question(&mut self, ctx: &egui::Context) {
+        let Some(step) = self.asked else { return };
+        let current = self.spec.cam;
+        let kinds = if step == Step::Close { self.unsaved() } else { vec![current.label_zh()] };
+        let frame = egui::Frame::popup(&ctx.global_style()).inner_margin(18);
+        let r = egui::Modal::new(egui::Id::new("unsaved")).frame(frame).show(ctx, |ui| {
+            ui.set_width(430.0);
+            ui.label(RichText::new("設定還沒有儲存").size(18.0).strong());
+            ui.add_space(4.0);
+            let what = match step {
+                Step::Close => "關閉視窗後，修改過的設定會消失",
+                Step::Open => "開啟別的參數檔後，目前的設定會被取代",
+                Step::Reset => "重設後，目前的設定會恢復為預設範例",
+            };
+            ui.label(format!("{}：{what}。", kinds.join("、")));
+            if step == Step::Close && kinds.len() > 1 {
+                ui.label("「儲存參數」一次儲存一種，會依序詢問每一種的檔名。");
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                let save = ui.button(RichText::new("儲存參數…").strong()).clicked();
+                let go = ui.button(match step {
+                    Step::Close => "不儲存，直接關閉",
+                    Step::Open => "不儲存，開啟檔案",
+                    Step::Reset => "不儲存，直接重設",
+                });
+                (save, go.clicked(), ui.button("取消").clicked())
+            })
+            .inner
+        });
+        let (save, go, cancel) = r.inner;
+        if save {
+            // the first one of several kinds stays asked about
+            self.asked = None;
+            if !self.edited[index(current)]
+                && let Some(kind) = CamKind::ALL.into_iter().find(|k| self.edited[index(*k)])
+            {
+                self.switch_to_stashed(kind);
+            }
+            if self.save_spec() {
+                if step == Step::Close && !self.unsaved().is_empty() { self.asked = Some(step) } else { self.go_on(step) }
+            }
+        } else if go {
+            self.go_on(step);
+        } else if cancel || r.should_close() {
+            self.asked = None;
+        }
+    }
+
+    /// Shows the parameters of another kind as they were left.
+    fn switch_to_stashed(&mut self, kind: CamKind) {
+        if let Some(spec) = self.stash[index(kind)].take() {
+            self.stash[index(self.spec.cam)] = Some(self.spec.clone());
+            self.set_spec(spec);
+        }
+    }
+
     fn load_spec(&mut self) {
         let Some(p) = rfd::FileDialog::new().set_title("開啟參數檔").add_filter("凸輪參數 JSON", &["json"]).pick_file() else {
             return;
         };
         match agent::read_spec(&p) {
             Ok(s) => {
+                self.edited[index(s.cam)] = false;
                 self.set_spec(s);
                 self.set_status(format!("已載入 {}", p.display()), false);
             }
@@ -379,14 +567,45 @@ impl App {
         }
     }
 
-    fn save_spec(&mut self) {
+    fn import_motion(&mut self) {
+        let dialog = rfd::FileDialog::new().set_title("匯入運動曲線").add_filter("表格 (CSV、TXT)", &["csv", "txt", "tsv", "dat"]).add_filter("所有檔案", &["*"]);
+        if let Some(p) = dialog.pick_file() {
+            self.import_from(&p);
+        }
+    }
+
+    /// Reads a table with angles and positions into the position diagram.
+    pub fn import_from(&mut self, p: &Path) {
+        match agent::import_motion(p, self.spec.cam.cycle()) {
+            Ok(got) => {
+                let text = got.text(self.spec.unit());
+                self.spec.motion.diagram = got.diagram;
+                self.spec.motion.source = MotionSource::Diagram;
+                self.draw.selected = None;
+                self.on_change();
+                self.set_status(text, false);
+            }
+            Err(e) => self.set_status(format!("無法匯入：{e}"), true),
+        }
+    }
+
+    fn save_spec(&mut self) -> bool {
         let name = format!("{}.json", file_name(self.spec.cam));
         let dialog = rfd::FileDialog::new().set_title("儲存參數檔").add_filter("凸輪參數 JSON", &["json"]).set_file_name(&name);
-        let Some(p) = dialog.save_file() else { return };
-        match agent::write_spec(&self.spec, &p) {
-            Ok(()) => self.set_status(format!("已儲存 {}", p.display()), false),
+        dialog.save_file().is_some_and(|p| self.save_spec_to(&p))
+    }
+
+    /// Writes the parameters to a file. Returns whether this has worked.
+    pub fn save_spec_to(&mut self, p: &Path) -> bool {
+        let written = agent::write_spec(&self.spec, p);
+        match &written {
+            Ok(()) => {
+                self.edited[index(self.spec.cam)] = false;
+                self.set_status(format!("已儲存 {}", p.display()), false);
+            }
             Err(e) => self.set_status(format!("無法儲存: {e}"), true),
         }
+        written.is_ok()
     }
 
     /// Why nothing can be exported now.
@@ -397,23 +616,38 @@ impl App {
             Some("請先修正參數錯誤")
         } else if self.model_current().is_none() {
             Some("模型計算中")
+        } else if self.out.format.is_page() && self.out.show.is_empty() {
+            Some("請至少勾選一項內容")
         } else {
             None
         }
     }
 
     fn export(&mut self) {
-        let (filter, exts): (&str, &[&str]) = match self.fmt {
+        let format = self.out.format;
+        let (filter, exts): (&str, &[&str]) = match format {
             Format::Step => ("STEP (AP214)", &["step", "stp"]),
             Format::Stl => ("STL (binary)", &["stl"]),
             Format::Dxf => ("DXF (2D)", &["dxf"]),
-            Format::Csv => ("CSV", &["csv"]),
+            Format::Gcode => ("G-code", &["nc", "gcode"]),
+            Format::Csv | Format::Results => ("CSV", &["csv"]),
+            Format::Pdf => ("PDF", &["pdf"]),
+            Format::Png => ("PNG", &["png"]),
+            Format::Svg => ("SVG", &["svg"]),
         };
-        let name = format!("{}.{}", file_name(self.spec.cam), self.fmt.ext());
+        // both tables may be wanted
+        let name = format!("{}{}.{}", file_name(self.spec.cam), if format == Format::Results { "_results" } else { "" }, format.ext());
         let Some(path) = rfd::FileDialog::new().set_title("匯出").add_filter(filter, exts).set_file_name(&name).save_file() else {
             return;
         };
         self.export_to(&path);
+    }
+
+    /// Writes the table of the motion and the outline to `path`, in the background.
+    pub fn export_table_to(&mut self, path: &Path) {
+        let selected = std::mem::replace(&mut self.out.format, Format::Csv);
+        self.export_to(path);
+        self.out.format = selected;
     }
 
     /// Writes the current model to `path` in the selected format, in the background.
@@ -425,9 +659,9 @@ impl App {
         let path = PathBuf::from(path);
         self.exporting = true;
         self.set_status(format!("正在匯出 {} …", path.display()), false);
-        let (format, follower) = (self.fmt, self.with_follower);
+        let what = self.out.clone();
         spawn(&self.ctx, &self.tx, move || {
-            let (result, seconds) = timed(|| model.export(&path, format, follower));
+            let (result, seconds) = timed(|| model.export(&path, &what));
             Done::File { result, seconds }
         });
     }
@@ -438,16 +672,16 @@ impl App {
         ui.horizontal(|ui| {
             ui.add_space(4.0);
             ui.label(RichText::new("凸輪產生器").size(20.0).strong());
-            ui.label(RichText::new("Cam Generator · STEP / STL / DXF / CSV").weak());
+            ui.label(RichText::new("Cam Generator · STEP / STL / DXF / G-code / PDF").weak());
             ui.separator();
             if ui.button("開啟參數…").on_hover_text("載入參數檔 (JSON，與命令列、AI agent 相同格式)").clicked() {
-                self.load_spec();
+                self.replace(Step::Open);
             }
             if ui.button("儲存參數…").on_hover_text("將目前設定存成參數檔 (JSON)，命令列、AI agent 也能使用").clicked() {
                 self.save_spec();
             }
             if ui.button("重設此類型").on_hover_text("恢復為此類型的預設範例").clicked() {
-                self.set_spec(start(self.spec.cam));
+                self.replace(Step::Reset);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(6.0);
@@ -464,7 +698,7 @@ impl App {
         let r = egui::Modal::new(egui::Id::new("agent")).frame(frame).show(ctx, |ui| {
             ui.set_width(660.0);
             ui.label(RichText::new("讓 AI agent 使用本程式").size(18.0).strong());
-            ui.label("AI agent 可以透過 MCP 計算尺寸、看預覽圖、開啟與儲存參數檔，並輸出 STEP、STL、DXF 或 CSV。");
+            ui.label("AI agent 可以透過 MCP 計算尺寸、看預覽圖、開啟與儲存參數檔，並輸出 STEP、STL、DXF、CSV，以及圖表與計算結果。");
             let [settings, command] = agent::connection();
             for (title, hint, text, copy) in [
                 ("MCP 設定檔", "加入後重新啟動 agent。Claude Desktop：Settings → Developer → Edit Config", settings, "複製設定"),
@@ -500,6 +734,9 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if self.exporting {
                     ui.label("匯出中…");
+                    ui.add(egui::Spinner::new());
+                } else if self.planning.is_some() {
+                    ui.label("尺寸計算中…");
                     ui.add(egui::Spinner::new());
                 } else if self.building || self.requested != self.version && self.plan.is_ok() {
                     ui.label("模型計算中…");
@@ -587,10 +824,18 @@ impl App {
     }
 
     fn drawing_panel(&mut self, ui: &mut egui::Ui) {
+        // the panel keeps its size while there is nothing to draw
+        ui.set_min_width(ui.available_width());
         let Some(sheet) = &self.sheet else { return };
         let stale = self.plan.is_err();
         ui.horizontal(|ui| {
-            let title = if matches!(sheet.plan.form, Form::Barrel(_)) { "溝槽展開圖與側視圖" } else { "正面圖與側視圖" };
+            let title = match (&sheet.plan.form, sheet.plan.spec.cam) {
+                (Form::Disc { .. }, _) => "正面圖與側視圖",
+                (_, CamKind::End) => "端面展開圖與側視圖",
+                (_, CamKind::Index) => "凸脊展開圖與側視圖",
+                _ if sheet.plan.spec.ridged() => "凸脊展開圖與側視圖",
+                _ => "溝槽展開圖與側視圖",
+            };
             ui.label(RichText::new(title).size(15.0).strong());
             if stale {
                 ui.colored_label(WARN, "上一個有效的設計");
@@ -601,10 +846,15 @@ impl App {
         sheet.paint(ui, vec2(w, tall), self.angle.to_radians(), self.hl);
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.label(RichText::new("運動曲線").size(15.0).strong());
-            ui.weak(format!("{} rpm · 點擊或拖曳可轉到該角度", crate::geom::plain(sheet.plan.spec.motion.rpm, 2)));
+            ui.label(RichText::new("曲線").size(15.0).strong());
+            for (forces, label, hint) in [(false, "運動", "位置、速度、加速度、躍度與壓力角"), (true, "受力", "位置、接觸力與驅動扭矩")] {
+                ui.selectable_value(&mut self.show_forces, forces, label).on_hover_text(hint);
+            }
+            let hint = format!("{} rpm · 點擊可轉到該角度", crate::geom::plain(sheet.plan.spec.motion.rpm, 2));
+            ui.add(egui::Label::new(RichText::new(hint).weak()).truncate());
         });
-        if let Some(angle) = charts::paint(ui, &sheet.plan, self.angle) {
+        let show: &[Content] = if self.show_forces { &charts::FORCES } else { &charts::MOTION };
+        if let Some(angle) = charts::paint(ui, &sheet.plan, show, Some(self.angle)) {
             (self.angle, self.playing) = (angle, false);
             ui.ctx().request_repaint();
         }
@@ -619,31 +869,23 @@ impl App {
                 return;
             }
             let Ok(plan) = &self.plan else { return };
-            let values = charts::results(plan, self.model_current().map(|m| m.volume()));
-            let columns = ((ui.available_width() / 250.0) as usize).clamp(1, 4);
-            let rows = values.len().div_ceil(columns);
-            egui::Grid::new("results").num_columns(3 * columns).spacing([8.0, 3.0]).show(ui, |ui| {
-                for row in 0..rows {
-                    for (label, value) in values.iter().skip(row).step_by(rows) {
-                        ui.weak(*label);
-                        ui.label(RichText::new(value).strong());
-                        ui.add_space(10.0);
-                    }
-                    ui.end_row();
-                }
-            });
-            ui.add_space(3.0);
-            for w in &plan.msg.warnings {
-                ui.colored_label(WARN, format!("⚠ {w}"));
-            }
-            for n in &plan.msg.notes {
-                ui.weak(format!("• {n}"));
-            }
+            charts::results_ui(ui, plan, self.model_current().map(|m| m.volume()));
         });
+    }
+
+    /// Keeps the window open until the user has decided about parameters that are not saved.
+    fn ask_first(&mut self) {
+        if !self.careless && self.screenshot.is_none() && !self.unsaved().is_empty() && self.ctx.input(|i| i.viewport().close_requested()) {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.asked = Some(Step::Close);
+        }
     }
 
     /// Keeps the window open until the file is complete, unless the user insists.
     fn finish_files_first(&mut self) {
+        if self.asked == Some(Step::Close) {
+            return;
+        }
         if self.leaving && !self.exporting {
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         } else if self.exporting && !self.leaving && self.ctx.input(|i| i.viewport().close_requested()) {
@@ -687,6 +929,7 @@ impl eframe::App for App {
         self.poll();
         self.animate(&ctx);
         let before = (self.spec.clone(), self.tolerance());
+        self.replaced = false;
 
         egui::Panel::top("top").show_inside(ui, |ui| {
             ui.add_space(4.0);
@@ -714,6 +957,9 @@ impl eframe::App for App {
             egui::CentralPanel::default().show_inside(ui, |ui| self.view_ui(ui));
         }
         if before.0.cam == self.spec.cam {
+            if before.0 != self.spec && !self.replaced {
+                self.edited[index(self.spec.cam)] = true;
+            }
             let held = ctx.input(|i| i.pointer.any_down());
             self.draw.note(&before.0.motion.diagram, &self.spec.motion.diagram, held);
         } else {
@@ -726,6 +972,8 @@ impl eframe::App for App {
         if self.agent_help {
             self.agent_dialog(&ctx);
         }
+        self.ask_first();
+        self.question(&ctx);
         self.schedule();
         self.finish_files_first();
         self.self_portrait(&ctx);
